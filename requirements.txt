@@ -1,4 +1,6 @@
 streamlit
 pandas
-yfinance
 plotly
+yfinance
+gspread
+google-auth
