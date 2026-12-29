@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+from services.expense_service import (
+    clear_expense_cache,
+    get_latest_sync_info,
+    load_expense_bundle,
+    normalize_statement_month,
+    summarize_group_expenses,
+    summarize_monthly_expenses,
+)
+
+REIMBURSEMENT_GROUP = "立替・精算"
+UNCLASSIFIED_GROUP = "未分類"
+
+
+def _resolve_columns(ledger_df: pd.DataFrame) -> dict[str, str | None]:
+    """ledger_view の列名ゆらぎを吸収して解決する。"""
+    cols = set(ledger_df.columns)
+
+    def _pick(*candidates: str) -> str | None:
+        for c in candidates:
+            if c in cols:
+                return c
+        return None
+
+    return {
+        "month": _pick("statement_month", "請求月"),
+        "date": _pick("tx_date", "利用日"),
+        "merchant": _pick("merchant_raw", "merchant_norm", "利用店名・商品名"),
+        "amount": _pick("amount", "利用金額"),
+        "group": _pick("group_name", "カテゴリ"),
+        "subgroup": _pick("subgroup_name", "サブカテゴリ"),
+        "source": _pick("source_type", "source_file", "データ元"),
+        "fp": _pick("tx_fingerprint"),
+    }
+
+
+def render_expenses_page() -> None:
+    st.title("💳 支出・キャッシュアウト")
+    st.caption(
+        "expenseBase（Google Sheets）の ledger_view / sync_log を参照し、"
+        "月次支出の把握と余力シミュレータへの受け渡し額を算出します。"
+    )
+
+    with st.sidebar:
+        st.header("🧾 支出データ設定")
+        if st.button("expenseBase を再読込（キャッシュ破棄）", use_container_width=True):
+            clear_expense_cache()
+            st.rerun()
+
+        exclude_reimbursement = st.toggle(
+            f"「{REIMBURSEMENT_GROUP}」を除外",
+            value=True,
+            key="exp_exclude_reimbursement",
+        )
+        include_unclassified_in_forecast = st.toggle(
+            "支出見込に「未分類」を含める（保守的）",
+            value=True,
+            key="exp_include_unclassified",
+        )
+
+    with st.spinner("expenseBase から支出データを読み込み中..."):
+        bundle = load_expense_bundle()
+
+    errors: list[str] = bundle.get("errors", [])
+    if errors:
+        with st.expander(f"読込エラー / 警告（{len(errors)}件）", expanded=True):
+            for err in errors:
+                st.error(err)
+
+    ledger_df: pd.DataFrame = bundle.get("ledger_view", pd.DataFrame())
+    triage_df: pd.DataFrame = bundle.get("triage_queue", pd.DataFrame())
+    sync_log_df: pd.DataFrame = bundle.get("sync_log", pd.DataFrame())
+
+    if ledger_df.empty:
+        st.info(
+            "ledger_view のデータが空か、取得できませんでした。"
+            "Secrets の spreadsheet_id およびサービスアカウントの共有権限を確認してください。"
+        )
+        return
+
+    # --- 1. 同期・鮮度バナー ---
+    sync_info = get_latest_sync_info(sync_log_df)
+    pending_count = 0
+    conflict_count = 0
+    if not triage_df.empty and "status" in triage_df.columns:
+        status_series = triage_df["status"].astype(str).str.lower()
+        pending_count = int((status_series == "pending").sum())
+        conflict_count = int((status_series == "conflict").sum())
+
+    ts_display = sync_info["timestamp"]
+    if ts_display == "-" and sync_info.get("last_success_timestamp", "-") != "-":
+        ts_display = f"- (最終成功: {sync_info['last_success_timestamp']})"
+
+    st.info(
+        f"最終同期: **{ts_display or '-'}** | "
+        f"対象月: **{sync_info['statement_month'] or '-'}** | "
+        f"種別: **{sync_info['source_type'] or '-'}** | "
+        f"状態: **{sync_info['status'] or '-'}** | "
+        f"triage残件: **pending {pending_count}件 / conflict {conflict_count}件**"
+    )
+
+    # --- 2. 対象月の選択 ---
+    months = sorted(
+        {
+            normalize_statement_month(m)
+            for m in ledger_df["statement_month"].dropna().tolist()
+            if normalize_statement_month(m)
+        }
+    )
+    if not months:
+        st.warning("有効な statement_month が見つかりません。")
+        return
+
+    default_month_idx = len(months) - 1
+    prev_month = st.session_state.get("selected_statement_month")
+    if prev_month in months:
+        default_month_idx = months.index(prev_month)
+
+    selected_month = st.selectbox(
+        "対象請求月 (statement_month)",
+        options=months,
+        index=default_month_idx,
+        key="exp_selected_month",
+    )
+    st.session_state["selected_statement_month"] = selected_month
+
+    month_df = ledger_df[ledger_df["statement_month"] == selected_month].copy()
+    month_filtered_df = month_df.copy()
+    if exclude_reimbursement:
+        month_filtered_df = month_filtered_df[
+            month_filtered_df["group_name"] != REIMBURSEMENT_GROUP
+        ]
+
+    # 余力シミュレータへ渡す支出見込の算出
+    forecast_df = month_filtered_df.copy()
+    if not include_unclassified_in_forecast:
+        forecast_df = forecast_df[forecast_df["group_name"] != UNCLASSIFIED_GROUP]
+
+    total_raw_month = float(month_df["amount"].sum()) if not month_df.empty else 0.0
+    total_filtered_month = (
+        float(month_filtered_df["amount"].sum()) if not month_filtered_df.empty else 0.0
+    )
+    reimbursement_month = (
+        float(
+            month_df[month_df["group_name"] == REIMBURSEMENT_GROUP]["amount"].sum()
+        )
+        if not month_df.empty
+        else 0.0
+    )
+    unclassified_df = (
+        month_df[month_df["group_name"] == UNCLASSIFIED_GROUP]
+        if not month_df.empty
+        else pd.DataFrame()
+    )
+    unclassified_count = int(len(unclassified_df))
+    unclassified_amount = (
+        float(unclassified_df["amount"].sum()) if not unclassified_df.empty else 0.0
+    )
+    expected_expense = float(forecast_df["amount"].sum()) if not forecast_df.empty else 0.0
+
+    # 共有契約（ページ1：余力＆買い増しシミュレータ向け）
+    st.session_state["expense_forecast_summary"] = {
+        "statement_month": selected_month,
+        "exclude_reimbursement": exclude_reimbursement,
+        "include_unclassified": include_unclassified_in_forecast,
+        "expected_expense": expected_expense,
+        "raw_total": total_raw_month,
+        "reimbursement_amount": reimbursement_month,
+        "unclassified_count": unclassified_count,
+        "unclassified_amount": unclassified_amount,
+    }
+
+    # --- 3. KPI 4枚 ---
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(
+        f"{selected_month} 支出合計",
+        f"{total_filtered_month:,.0f} 円",
+        delta=f"立替除外 -{reimbursement_month:,.0f} 円"
+        if exclude_reimbursement and reimbursement_month > 0
+        else None,
+        delta_color="off",
+    )
+    k2.metric("余力計算への引渡額", f"{expected_expense:,.0f} 円")
+    k3.metric(
+        "未分類残件",
+        f"{unclassified_count} 件",
+        delta=f"{unclassified_amount:,.0f} 円" if unclassified_amount > 0 else None,
+        delta_color="off",
+    )
+    k4.metric("立替・精算（参考）", f"{reimbursement_month:,.0f} 円")
+
+    # --- 4. グラフ（月次推移 ＆ カテゴリ別内訳） ---
+    monthly_summary = summarize_monthly_expenses(
+        ledger_df,
+        exclude_reimbursement=exclude_reimbursement,
+        reimbursement_group=REIMBURSEMENT_GROUP,
+    )
+    group_summary = summarize_group_expenses(
+        ledger_df,
+        statement_month=selected_month,
+        exclude_reimbursement=exclude_reimbursement,
+        reimbursement_group=REIMBURSEMENT_GROUP,
+    )
+
+    g_col1, g_col2 = st.columns([1.3, 1.0])
+    with g_col1:
+        st.subheader("📈 月次支出推移（昇順）")
+        if monthly_summary.empty:
+            st.info("月次集計データがありません。")
+        else:
+            fig_m = px.bar(
+                monthly_summary,
+                x="statement_month",
+                y="amount",
+                text_auto=".0f",
+                labels={"statement_month": "請求月", "amount": "支出額(円)"},
+            )
+            st.plotly_chart(fig_m, use_container_width=True)
+
+    with g_col2:
+        st.subheader(f"🧩 カテゴリ別内訳（{selected_month}）")
+        if group_summary.empty:
+            st.info("カテゴリ集計データがありません。")
+        else:
+            fig_g = px.bar(
+                group_summary.sort_values("amount", ascending=True),
+                x="amount",
+                y="group_name",
+                orientation="h",
+                text_auto=".0f",
+                labels={"amount": "支出額(円)", "group_name": "カテゴリ"},
+            )
+            st.plotly_chart(fig_g, use_container_width=True)
+
+    # --- 5. 明細テーブル（検索・未分類フィルタ・高額順） ---
+    st.subheader(f"📋 明細一覧（{selected_month}）")
+    f_col1, f_col2, f_col3 = st.columns([1.5, 1.2, 2.0])
+    group_options = ["すべて"] + sorted(
+        month_df["group_name"].dropna().astype(str).unique().tolist()
+    )
+    selected_group = f_col1.selectbox("カテゴリ絞込", options=group_options, key="exp_group_filter")
+    only_unclassified = f_col2.checkbox("未分類のみ表示", value=False, key="exp_only_unclass")
+    keyword = f_col3.text_input("店名・摘要検索", value="", key="exp_keyword").strip().lower()
+
+    detail_df = month_df.copy()
+    if exclude_reimbursement and selected_group == "すべて":
+        detail_df = detail_df[detail_df["group_name"] != REIMBURSEMENT_GROUP]
+    if selected_group != "すべて":
+        detail_df = detail_df[detail_df["group_name"] == selected_group]
+    if only_unclassified:
+        detail_df = detail_df[detail_df["group_name"] == UNCLASSIFIED_GROUP]
+
+    col_map = _resolve_columns(detail_df)
+    merchant_col = col_map["merchant"]
+    if keyword and merchant_col:
+        detail_df = detail_df[
+            detail_df[merchant_col].astype(str).str.lower().str.contains(keyword, na=False)
+        ]
+
+    detail_df = detail_df.sort_values("amount", ascending=False)
+    if detail_df.empty:
+        st.info("条件に一致する明細はありません。")
+        return
+
+    show_cols = [
+        c
+        for c in [
+            col_map["month"],
+            col_map["date"],
+            col_map["group"],
+            col_map["subgroup"],
+            merchant_col,
+            col_map["amount"],
+            col_map["source"],
+        ]
+        if c and c in detail_df.columns
+    ]
+
+    format_dict = {}
+    if col_map["amount"] and col_map["amount"] in show_cols:
+        format_dict[col_map["amount"]] = "{:,.0f}"
+
+    st.dataframe(
+        detail_df[show_cols].style.format(format_dict),
+        use_container_width=True,
+        hide_index=True,
+    )

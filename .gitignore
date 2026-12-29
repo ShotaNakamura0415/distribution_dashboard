@@ -1,4 +1,43 @@
-*.csv
+# Python / venv
 .venv/
+venv/
 __pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Streamlit secrets & local config
 .streamlit/secrets.toml
+.streamlit/*secrets*.toml
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*service-account*.json
+*service_account*.json
+
+# Financial / local artifacts
+*.csv
+*.pdf
+*.xlsx
+*.xls
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.bak
+*.tmp
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+!.vscode/settings.json.example
