@@ -23,6 +23,24 @@ COLOR_MAP = {
 }
 
 
+def _resolve_effective_ref_month(
+    target_year: int,
+    current_year: int,
+    current_month: int,
+) -> int:
+    """
+    対象年に応じた予測・試算用の基準月を返す。
+    - 来年以降: 1（1月〜12月すべてを予測対象）
+    - 今年: current_month（今月以降を予測対象）
+    - 過去年: 13（予測なし・実績のみ）
+    """
+    if target_year > current_year:
+        return 1
+    if target_year < current_year:
+        return 13
+    return current_month
+
+
 def _build_editable_holdings_df(
     df_portfolio: pd.DataFrame,
     meta_by_code: dict[str, dict],
@@ -80,6 +98,9 @@ def _clear_cached_csv_state() -> None:
         "div_meta_by_code",
         "div_actual_rows",
         "div_forecast_rows",
+        "div_forecast_year",
+        "div_fetch_errors",
+        "div_forecast_errors",
         "div_errors",
         "div_holdings_editor",
         "div_holdings_editor_current",
@@ -213,6 +234,12 @@ def render_dividends_nisa_page() -> None:
         st.warning("保有証券データを読み取れませんでした。CSVの形式を確認してください。")
         return
 
+    effective_ref_month = _resolve_effective_ref_month(
+        target_year=target_year,
+        current_year=current_year,
+        current_month=current_month,
+    )
+
     actual_rows: list[dict] = []
     paid_codes_now: set[str] = set()
     if history_bytes:
@@ -221,6 +248,7 @@ def render_dividends_nisa_page() -> None:
             target_year=target_year,
             reference_month=current_month,
         )
+    paid_codes_for_forecast = paid_codes_now if target_year == current_year else set()
 
     if st.sidebar.button("配当計算・更新を実行（キャッシュ利用）", type="primary"):
         meta_by_code: dict[str, dict] = {}
@@ -238,8 +266,8 @@ def render_dividends_nisa_page() -> None:
 
         forecast_rows, forecast_errors = build_forecast_rows(
             df_portfolio=df_p,
-            paid_codes_this_month=paid_codes_now,
-            reference_month=current_month,
+            paid_codes_this_month=paid_codes_for_forecast,
+            reference_month=effective_ref_month,
             meta_by_code=meta_by_code,
         )
 
@@ -247,18 +275,37 @@ def render_dividends_nisa_page() -> None:
         st.session_state["div_meta_by_code"] = meta_by_code
         st.session_state["div_actual_rows"] = actual_rows
         st.session_state["div_forecast_rows"] = forecast_rows
+        st.session_state["div_forecast_year"] = target_year
+        st.session_state["div_fetch_errors"] = fetch_errors
+        st.session_state["div_forecast_errors"] = forecast_errors
         st.session_state["div_errors"] = fetch_errors + forecast_errors
         st.session_state["div_holdings_editor"] = holdings_df
         st.session_state["div_holdings_editor_current"] = holdings_df.copy()
         _bump_editor_version()
         st.rerun()
 
-    if "div_forecast_rows" not in st.session_state:
+    if "div_meta_by_code" not in st.session_state or "div_forecast_rows" not in st.session_state:
         st.info("サイドバーの「配当計算・更新を実行」を押すと、実績＋予測が描画されます。")
         return
 
     meta_by_code = st.session_state.get("div_meta_by_code", {})
-    forecast_rows = st.session_state.get("div_forecast_rows", [])
+
+    # 対象年が切り替わった場合は、キャッシュ済みメタデータから予測行を自動再計算
+    if st.session_state.get("div_forecast_year") != target_year:
+        forecast_rows, forecast_errors = build_forecast_rows(
+            df_portfolio=df_p,
+            paid_codes_this_month=paid_codes_for_forecast,
+            reference_month=effective_ref_month,
+            meta_by_code=meta_by_code,
+        )
+        fetch_errors = st.session_state.get("div_fetch_errors", [])
+        st.session_state["div_forecast_rows"] = forecast_rows
+        st.session_state["div_forecast_year"] = target_year
+        st.session_state["div_forecast_errors"] = forecast_errors
+        st.session_state["div_errors"] = fetch_errors + forecast_errors
+    else:
+        forecast_rows = st.session_state.get("div_forecast_rows", [])
+
     errors = st.session_state.get("div_errors", [])
 
     if errors:
@@ -278,7 +325,7 @@ def render_dividends_nisa_page() -> None:
         simulation_rows, est_sim_cost = build_simulation_rows_from_table(
             df_edited=current_editor_df,
             meta_by_code=meta_by_code,
-            reference_month=current_month,
+            reference_month=effective_ref_month,
             include_past_months=include_past_in_sim,
         )
     else:
@@ -303,7 +350,7 @@ def render_dividends_nisa_page() -> None:
     after_total = act_total + pre_total + sim_total
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("今年の実績 (入金済み)", f"{act_total:,.0f} 円")
+    k1.metric(f"{target_year}年の実績 (入金済み)", f"{act_total:,.0f} 円")
     k2.metric("今後の予測 (手取り)", f"{pre_total:,.0f} 円")
     k3.metric(
         "追加シミュレーション",
@@ -332,10 +379,11 @@ def render_dividends_nisa_page() -> None:
 
     # --- 3. 月別詳細テーブル（現状＋シミュレーション内訳） ---
     st.subheader("🔍 月別の詳細内訳")
+    default_month_index = 0 if target_year > current_year else current_month - 1
     selected_month_label = st.selectbox(
         "表示月を選択",
         [f"{m}月" for m in range(1, 13)],
-        index=current_month - 1,
+        index=default_month_index,
     )
     m_int = int(selected_month_label.replace("月", ""))
 
