@@ -70,6 +70,44 @@ def _bump_editor_version() -> None:
     st.session_state["holdings_editor_version"] = current_version + 1
 
 
+def _publish_dividend_summary_to_state(
+    df_detail: pd.DataFrame,
+    target_year: int,
+) -> None:
+    """余力シミュレータ連携用に月別（1〜12月）の税引後配当サマリーを session_state へ保存する。"""
+    monthly_total: dict[int, int] = {}
+    monthly_forecast: dict[int, int] = {}
+    monthly_actual: dict[int, int] = {}
+
+    if df_detail is not None and not df_detail.empty:
+        base_df = df_detail[df_detail["区分"].isin(["実績(確定)", "予測(未入金)"])]
+        forecast_df = df_detail[df_detail["区分"] == "予測(未入金)"]
+        actual_df = df_detail[df_detail["区分"] == "実績(確定)"]
+
+        for m in range(1, 13):
+            monthly_total[m] = int(round(float(base_df[base_df["月"] == m]["入金額"].sum())))
+            monthly_forecast[m] = int(
+                round(float(forecast_df[forecast_df["月"] == m]["入金額"].sum()))
+            )
+            monthly_actual[m] = int(
+                round(float(actual_df[actual_df["月"] == m]["入金額"].sum()))
+            )
+    else:
+        for m in range(1, 13):
+            monthly_total[m] = 0
+            monthly_forecast[m] = 0
+            monthly_actual[m] = 0
+
+    st.session_state["dividend_forecast_summary"] = {
+        "target_year": int(target_year),
+        "monthly_net_total": monthly_total,
+        "monthly_net_forecast": monthly_forecast,
+        "monthly_net_actual": monthly_actual,
+        "annual_net_total": sum(monthly_total.values()),
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
 def render_dividends_nisa_page() -> None:
     st.title("📈 配当・NISA枠ビュー")
     st.caption(
@@ -200,6 +238,9 @@ def render_dividends_nisa_page() -> None:
         simulation_rows=simulation_rows,
     )
     df_sum = summarize_by_month_and_category(df_detail)
+
+    # 余力＆買い増しシミュレータ向けに月別税引後配当サマリーを共有
+    _publish_dividend_summary_to_state(df_detail, target_year=int(target_year))
 
     # --- 1. 上段 KPI（現状＋試算差分） ---
     act_total = float(df_detail[df_detail["区分"] == "実績(確定)"]["入金額"].sum())

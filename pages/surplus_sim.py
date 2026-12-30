@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -19,6 +21,52 @@ DEFAULT_MIN_RESERVE = 300_000
 DEFAULT_NISA_REMAINING = 2_400_000
 
 
+def _extract_latest_salary(bank_df: pd.DataFrame) -> tuple[int, str]:
+    """bank_tx_raw から直近の給与入金額と取引日を抽出する。"""
+    if bank_df is None or bank_df.empty:
+        return 0, "-"
+
+    df = bank_df.copy()
+    if "_row_order" not in df.columns:
+        df["_row_order"] = range(len(df))
+
+    desc_col = "description_norm" if "description_norm" in df.columns else "description_raw"
+    if desc_col not in df.columns or "amount" not in df.columns:
+        return 0, "-"
+
+    salary_df = df[
+        (df["amount"] > 0)
+        & (df[desc_col].astype(str).str.contains("給与", na=False))
+    ]
+    if salary_df.empty:
+        return 0, "-"
+
+    ordered = salary_df.sort_values(by=["tx_date", "_row_order"], ascending=[True, True])
+    latest = ordered.iloc[-1]
+    return int(round(float(latest["amount"]))), str(latest.get("tx_date", "-"))
+
+
+def _get_linked_dividend_for_month(
+    target_month: int,
+    dividend_mode: str,
+) -> tuple[int, str]:
+    """dividends_nisa ページの集計結果から指定月の税引後分配金を取得する。"""
+    summary = st.session_state.get("dividend_forecast_summary")
+    if not isinstance(summary, dict):
+        return 0, "配当・NISAページ未読込（手動入力可）"
+
+    key = (
+        "monthly_net_forecast"
+        if dividend_mode == "未入金予測のみ"
+        else "monthly_net_total"
+    )
+    monthly_map = summary.get(key, {})
+    amount = int(monthly_map.get(target_month, 0))
+    year = summary.get("target_year", "")
+    mode_label = "未入金予測" if dividend_mode == "未入金予測のみ" else "実績＋予測"
+    return amount, f"配当・NISAページ連携 ({year}年{target_month}月・{mode_label})"
+
+
 def _compute_defaults(
     bundle: dict,
     bank_cost_mode: str,
@@ -27,9 +75,10 @@ def _compute_defaults(
     ledger_df: pd.DataFrame = bundle.get("ledger_view", pd.DataFrame())
     bank_df: pd.DataFrame = bundle.get("bank_tx_raw", pd.DataFrame())
 
-    # 1. メインバンク最新残高と銀行実支出
+    # 1. メインバンク最新残高・直近給与・銀行実支出
     bank_latest = get_latest_bank_balance(bank_df)
     bank_monthly = summarize_bank_monthly(bank_df)
+    latest_salary, latest_salary_date = _extract_latest_salary(bank_df)
 
     bank_balance = float(bank_latest.get("balance", 0.0))
     bank_latest_date = str(bank_latest.get("tx_date", "-"))
@@ -40,7 +89,10 @@ def _compute_defaults(
         if bank_cost_mode == "直近3か月平均":
             recent = bank_monthly.tail(3)
             bank_expense_default = float(recent["bank_expense"].mean())
-            bank_expense_label = f"直近{len(recent)}か月平均 ({recent.iloc[0]['tx_month']}〜{recent.iloc[-1]['tx_month']})"
+            bank_expense_label = (
+                f"直近{len(recent)}か月平均 "
+                f"({recent.iloc[0]['tx_month']}〜{recent.iloc[-1]['tx_month']})"
+            )
         else:
             latest_row = bank_monthly.iloc[-1]
             bank_expense_default = float(latest_row["bank_expense"])
@@ -75,6 +127,8 @@ def _compute_defaults(
     return {
         "bank_balance": int(round(bank_balance)),
         "bank_latest_date": bank_latest_date,
+        "latest_salary": latest_salary,
+        "latest_salary_date": latest_salary_date,
         "card_expense": int(round(card_expense_default)),
         "card_month": card_month,
         "card_source_note": card_source_note,
@@ -83,26 +137,44 @@ def _compute_defaults(
     }
 
 
-def _apply_defaults_to_state(defaults: dict) -> None:
+def _apply_defaults_to_state(
+    defaults: dict,
+    target_month: int,
+    dividend_mode: str,
+) -> None:
     """入力ウィジェット用の session_state を最新デフォルト値で上書きする。"""
+    div_amount, _ = _get_linked_dividend_for_month(target_month, dividend_mode)
+
     st.session_state["sim_bank_balance"] = defaults["bank_balance"]
     st.session_state["sim_broker_cash"] = 0
-    st.session_state["sim_planned_income"] = 0
+    st.session_state["sim_include_my_salary"] = False
+    st.session_state["sim_my_salary"] = defaults["latest_salary"]
+    st.session_state["sim_include_wife_salary"] = False
+    st.session_state["sim_wife_salary"] = 0
+    st.session_state["sim_include_child_allowance"] = target_month % 2 == 0
+    st.session_state["sim_child_allowance"] = 0
+    st.session_state["sim_other_income"] = 0
     st.session_state["sim_card_expense"] = defaults["card_expense"]
     st.session_state["sim_bank_expense"] = defaults["bank_expense"]
     st.session_state["sim_special_expense"] = 0
     st.session_state["sim_min_reserve"] = DEFAULT_MIN_RESERVE
+    st.session_state["sim_include_dividend_reinvest"] = True
+    st.session_state["sim_dividend_reinvest"] = div_amount
+    st.session_state["sim_buy_amount"] = div_amount
 
 
 def _build_waterfall_chart(
     bank_balance: int,
     broker_cash: int,
-    planned_income: int,
+    my_salary_eff: int,
+    wife_salary_eff: int,
+    child_allowance_eff: int,
+    other_income: int,
     card_expense: int,
     bank_expense: int,
     special_expense: int,
     min_reserve: int,
-    investable_surplus: int,
+    bank_investable_surplus: int,
 ) -> go.Figure:
     labels: list[str] = ["メインバンク残高"]
     values: list[int] = [bank_balance]
@@ -113,9 +185,24 @@ def _build_waterfall_chart(
         values.append(broker_cash)
         measures.append("relative")
 
-    if planned_income > 0:
-        labels.append("予定入金")
-        values.append(planned_income)
+    if my_salary_eff > 0:
+        labels.append("給与(自分)")
+        values.append(my_salary_eff)
+        measures.append("relative")
+
+    if wife_salary_eff > 0:
+        labels.append("給与(妻)")
+        values.append(wife_salary_eff)
+        measures.append("relative")
+
+    if child_allowance_eff > 0:
+        labels.append("児童手当")
+        values.append(child_allowance_eff)
+        measures.append("relative")
+
+    if other_income > 0:
+        labels.append("その他入金")
+        values.append(other_income)
         measures.append("relative")
 
     labels.extend(["カード引落予定", "銀行固定支出見込"])
@@ -127,11 +214,14 @@ def _build_waterfall_chart(
         values.append(-special_expense)
         measures.append("relative")
 
-    labels.extend(["最低維持残高", "投資可能余力"])
-    values.extend([-min_reserve, investable_surplus])
+    labels.extend(["最低維持残高", "銀行由来余力"])
+    values.extend([-min_reserve, bank_investable_surplus])
     measures.extend(["relative", "total"])
 
-    text_labels = [f"{v:+,.0f}円" if m == "relative" else f"{v:,.0f}円" for v, m in zip(values, measures)]
+    text_labels = [
+        f"{v:+,.0f}円" if m == "relative" else f"{v:,.0f}円"
+        for v, m in zip(values, measures)
+    ]
 
     fig = go.Figure(
         go.Waterfall(
@@ -146,7 +236,7 @@ def _build_waterfall_chart(
             decreasing={"marker": {"color": "#C62828"}},
             totals={
                 "marker": {
-                    "color": "#1565C0" if investable_surplus >= 0 else "#B71C1C"
+                    "color": "#1565C0" if bank_investable_surplus >= 0 else "#B71C1C"
                 }
             },
         )
@@ -165,9 +255,12 @@ def _build_waterfall_chart(
 def render_surplus_sim_page() -> None:
     st.title("💰 余力＆買い増しシミュレータ")
     st.caption(
-        "メインバンク最新残高と直近1回分の引き落とし見込（カード＋銀行固定支出）から、"
-        "安全に投資へ回せる余力と買い増し後の配当増加額を試算します。"
+        "メインバンク残高・固定入金（給与・児童手当）・直近1回分の引き落とし見込から銀行由来の安全余力を算出し、"
+        "分配金100%再投資枠と合算して総買い増し可能額を試算します。"
     )
+
+    now = datetime.now()
+    default_target_month = now.month
 
     with st.sidebar:
         st.header("⚙️ シミュレータ設定")
@@ -176,11 +269,28 @@ def render_surplus_sim_page() -> None:
             st.session_state.pop("sim_initialized", None)
             st.rerun()
 
+        target_month = int(
+            st.selectbox(
+                "判定対象月（児童手当・分配金連携）",
+                options=list(range(1, 13)),
+                index=default_target_month - 1,
+                format_func=lambda m: f"{m}月（{'偶数月・児童手当あり' if m % 2 == 0 else '奇数月'}）",
+                key="sim_target_month",
+            )
+        )
+
         bank_cost_mode = st.radio(
             "銀行固定支出の初期値ベース",
             options=["直近月実績", "直近3か月平均"],
             index=0,
             key="sim_bank_cost_mode",
+        )
+
+        dividend_mode = st.radio(
+            "配当・NISAページからの連携対象",
+            options=["当月合計（実績＋予測）", "未入金予測のみ"],
+            index=0,
+            key="sim_dividend_mode",
         )
 
     with st.spinner("expenseBase から最新残高・支出データを読み込み中..."):
@@ -193,37 +303,54 @@ def render_surplus_sim_page() -> None:
                 st.error(err)
 
     defaults = _compute_defaults(bundle, bank_cost_mode=bank_cost_mode)
+    linked_div_amount, linked_div_note = _get_linked_dividend_for_month(
+        target_month, dividend_mode
+    )
 
-    # 初回またはモード変更時にデフォルト値を反映
+    # 初回初期化および対象月・モード変更時の自動追従
     prev_mode = st.session_state.get("sim_prev_bank_cost_mode")
+    prev_target_month = st.session_state.get("sim_prev_target_month")
+    prev_div_mode = st.session_state.get("sim_prev_dividend_mode")
+
     if not st.session_state.get("sim_initialized"):
-        _apply_defaults_to_state(defaults)
+        _apply_defaults_to_state(defaults, target_month, dividend_mode)
         st.session_state["sim_initialized"] = True
         st.session_state["sim_prev_bank_cost_mode"] = bank_cost_mode
-    elif prev_mode != bank_cost_mode:
-        st.session_state["sim_bank_expense"] = defaults["bank_expense"]
-        st.session_state["sim_prev_bank_cost_mode"] = bank_cost_mode
+        st.session_state["sim_prev_target_month"] = target_month
+        st.session_state["sim_prev_dividend_mode"] = dividend_mode
+    else:
+        if prev_mode != bank_cost_mode:
+            st.session_state["sim_bank_expense"] = defaults["bank_expense"]
+            st.session_state["sim_prev_bank_cost_mode"] = bank_cost_mode
+        if prev_target_month != target_month:
+            st.session_state["sim_include_child_allowance"] = target_month % 2 == 0
+            st.session_state["sim_dividend_reinvest"] = linked_div_amount
+            st.session_state["sim_prev_target_month"] = target_month
+        if prev_div_mode != dividend_mode:
+            st.session_state["sim_dividend_reinvest"] = linked_div_amount
+            st.session_state["sim_prev_dividend_mode"] = dividend_mode
 
     # 基準データの鮮度バナー
     st.info(
         f"基準データ — メインバンク最終取引日: **{defaults['bank_latest_date']}** "
         f"（残高 **{defaults['bank_balance']:,.0f} 円**） | "
         f"カード引落参照: **{defaults['card_source_note']}** | "
-        f"銀行支出参照: **{defaults['bank_expense_label']}**"
+        f"銀行支出参照: **{defaults['bank_expense_label']}** | "
+        f"分配金: **{linked_div_note}**"
     )
 
     # --- 1. 前提パラメータ入力 ---
     header_col, btn_col = st.columns([3.5, 1.0])
     with header_col:
-        st.subheader("1️⃣ キャッシュフロー前提（直近1回分の引き落としベース）")
+        st.subheader(f"1️⃣ キャッシュフロー前提（{target_month}月・直近1回分の引き落としベース）")
     with btn_col:
         if st.button("最新データでリセット", use_container_width=True):
-            _apply_defaults_to_state(defaults)
+            _apply_defaults_to_state(defaults, target_month, dividend_mode)
             st.rerun()
 
     in_col1, in_col2, in_col3 = st.columns(3)
     with in_col1:
-        st.markdown("**プラス要因（手元キャッシュ）**")
+        st.markdown("**① 手元キャッシュ・固定入金**")
         bank_balance = int(
             st.number_input(
                 "メインバンク現在残高（円）",
@@ -239,18 +366,66 @@ def render_surplus_sim_page() -> None:
                 key="sim_broker_cash",
             )
         )
-        planned_income = int(
+
+        st.divider()
+        include_my_salary = st.checkbox(
+            f"給与収入（自分）を見込む（直近実績: {defaults['latest_salary']:,.0f}円 / {defaults['latest_salary_date']}）",
+            key="sim_include_my_salary",
+        )
+        my_salary = int(
             st.number_input(
-                "引き落とし前の予定入金（円・任意）",
+                "給与収入（自分・円）",
                 min_value=0,
                 step=10_000,
-                key="sim_planned_income",
-                help="今すぐ判定する場合は 0、次回給与や配当の着金を見込む場合はその額を入力",
+                key="sim_my_salary",
+                disabled=not include_my_salary,
+            )
+        )
+
+        include_wife_salary = st.checkbox(
+            "給与収入（妻）を見込む",
+            key="sim_include_wife_salary",
+        )
+        wife_salary = int(
+            st.number_input(
+                "給与収入（妻・円）",
+                min_value=0,
+                step=10_000,
+                key="sim_wife_salary",
+                disabled=not include_wife_salary,
+            )
+        )
+
+        allowance_label = (
+            f"児童手当を見込む（{target_month}月は偶数月・10日入金）"
+            if target_month % 2 == 0
+            else f"児童手当を見込む（{target_month}月は奇数月・通常なし）"
+        )
+        include_child_allowance = st.checkbox(
+            allowance_label,
+            key="sim_include_child_allowance",
+        )
+        child_allowance = int(
+            st.number_input(
+                "児童手当（2か月分まとめて入金・円）",
+                min_value=0,
+                step=10_000,
+                key="sim_child_allowance",
+                disabled=not include_child_allowance,
+            )
+        )
+
+        other_income = int(
+            st.number_input(
+                "その他予定入金（還付・立替精算など・円）",
+                min_value=0,
+                step=10_000,
+                key="sim_other_income",
             )
         )
 
     with in_col2:
-        st.markdown("**マイナス要因（直近1回分の出費）**")
+        st.markdown("**② 直近1回分の出費（マイナス要因）**")
         card_expense = int(
             st.number_input(
                 "カード引落予定額（円）",
@@ -279,10 +454,10 @@ def render_surplus_sim_page() -> None:
         )
 
     with in_col3:
-        st.markdown("**安全ライン（生活防衛バッファ）**")
+        st.markdown("**③ 安全ライン ＆ 分配金100%再投資枠**")
         min_reserve = int(
             st.number_input(
-                "最低維持残高（円）",
+                "最低維持残高（生活防衛バッファ・円）",
                 min_value=0,
                 step=50_000,
                 key="sim_min_reserve",
@@ -290,59 +465,107 @@ def render_surplus_sim_page() -> None:
             )
         )
 
-    # --- 2. 余力計算 ---
-    total_cash_available = bank_balance + broker_cash + planned_income
+        st.divider()
+        include_dividend_reinvest = st.checkbox(
+            "分配金収入を100%再投資枠として加算",
+            key="sim_include_dividend_reinvest",
+            help="生活費バッファとは切り離し、入ってきた分配金をそのまま買い増し原資に充てます。",
+        )
+        dividend_reinvest_input = int(
+            st.number_input(
+                f"{target_month}月の分配金収入・税引後（円）",
+                min_value=0,
+                step=1_000,
+                key="sim_dividend_reinvest",
+                disabled=not include_dividend_reinvest,
+            )
+        )
+        if "dividend_forecast_summary" in st.session_state:
+            st.caption(f"連携元: {linked_div_note}（自動反映: {linked_div_amount:,.0f} 円）")
+            if st.button("配当・NISAページの最新値で上書き", use_container_width=True):
+                st.session_state["sim_dividend_reinvest"] = linked_div_amount
+                st.rerun()
+        else:
+            st.caption(
+                "※ 「📈 配当・NISA枠」ページでCSV計算を実行すると、当月の税引後分配金が自動連携されます。"
+            )
+
+    # --- 2. 余力計算（2階建てモデル） ---
+    my_salary_eff = my_salary if include_my_salary else 0
+    wife_salary_eff = wife_salary if include_wife_salary else 0
+    child_allowance_eff = child_allowance if include_child_allowance else 0
+    fixed_income_total = my_salary_eff + wife_salary_eff + child_allowance_eff + other_income
+
+    total_cash_available = bank_balance + broker_cash + fixed_income_total
     total_planned_outflow = card_expense + bank_expense + special_expense
     balance_after_outflow = total_cash_available - total_planned_outflow
-    investable_surplus = balance_after_outflow - min_reserve
-    safe_buy_cap = max(0, investable_surplus)
+
+    # 1階：銀行由来の安全余力
+    bank_investable_surplus = balance_after_outflow - min_reserve
+    bank_safe_buy_cap = max(0, bank_investable_surplus)
+
+    # 2階：分配金100%再投資枠
+    dividend_reinvest_budget = dividend_reinvest_input if include_dividend_reinvest else 0
+
+    # 総買い増し可能額
+    total_buy_cap = bank_safe_buy_cap + dividend_reinvest_budget
 
     # --- 3. 結論KPI（4枚） ---
     st.divider()
     k1, k2, k3, k4 = st.columns(4)
     k1.metric(
-        "利用可能キャッシュ合計",
-        f"{total_cash_available:,.0f} 円",
-        delta=f"銀行 {bank_balance:,.0f} 円",
+        "引落後の銀行着地残高（投資前）",
+        f"{balance_after_outflow:,.0f} 円",
+        delta=f"固定入金 +{fixed_income_total:,.0f} / 支出 -{total_planned_outflow:,.0f}",
         delta_color="off",
     )
     k2.metric(
-        "直近1回分の予定支出合計",
-        f"{total_planned_outflow:,.0f} 円",
-        delta=f"カード {card_expense:,.0f} + 銀行 {bank_expense:,.0f}",
-        delta_color="off",
+        "① 銀行由来の安全余力",
+        f"{bank_safe_buy_cap:,.0f} 円",
+        delta=f"最低維持ライン比 {bank_investable_surplus:+,.0f} 円",
+        delta_color="normal" if bank_investable_surplus >= 0 else "inverse",
     )
     k3.metric(
-        "引落後の着地残高（投資前）",
-        f"{balance_after_outflow:,.0f} 円",
-        delta=f"最低維持ライン比 {investable_surplus:+,.0f} 円",
-        delta_color="normal" if investable_surplus >= 0 else "inverse",
+        "② 分配金 再投資枠（100%）",
+        f"{dividend_reinvest_budget:,.0f} 円",
+        delta=f"{target_month}月 税引後分配金",
+        delta_color="off",
     )
     k4.metric(
-        "投資可能余力（安全枠）",
-        f"{safe_buy_cap:,.0f} 円",
-        delta="投資可能" if investable_surplus > 0 else "バッファ不足（見送り推奨）",
-        delta_color="normal" if investable_surplus > 0 else "inverse",
+        "総買い増し可能額（①＋②）",
+        f"{total_buy_cap:,.0f} 円",
+        delta="投資可能" if total_buy_cap > 0 else "見送り推奨",
+        delta_color="normal" if total_buy_cap > 0 else "inverse",
     )
 
-    if investable_surplus < 0:
-        st.warning(
-            f"直近1回分の引き落としと最低維持残高（{min_reserve:,.0f} 円）を考慮すると、"
-            f"**{abs(investable_surplus):,.0f} 円不足**しています。"
-            "予定入金（次回給与など）を待つか、最低維持残高・支出前提を見直してください。"
-        )
+    if bank_investable_surplus < 0:
+        if dividend_reinvest_budget > 0:
+            st.warning(
+                f"銀行口座側は最低維持残高（{min_reserve:,.0f} 円）に対して "
+                f"**{abs(bank_investable_surplus):,.0f} 円不足**していますが、"
+                f"分配金再投資枠（**{dividend_reinvest_budget:,.0f} 円**）の範囲内であれば銀行残高を削らずに再投資できます。"
+            )
+        else:
+            st.warning(
+                f"直近1回分の引き落としと最低維持残高（{min_reserve:,.0f} 円）を考慮すると、"
+                f"**{abs(bank_investable_surplus):,.0f} 円不足**しています。"
+                "給与入金を ON にするか、支出前提・最低維持残高を見直してください。"
+            )
 
-    # --- 4. ウォーターフォールチャート ---
-    st.subheader("2️⃣ 余力算出内訳（ウォーターフォール）")
+    # --- 4. ウォーターフォールチャート（銀行キャッシュフロー側） ---
+    st.subheader("2️⃣ 銀行由来の余力算出内訳（ウォーターフォール）")
     fig_wf = _build_waterfall_chart(
         bank_balance=bank_balance,
         broker_cash=broker_cash,
-        planned_income=planned_income,
+        my_salary_eff=my_salary_eff,
+        wife_salary_eff=wife_salary_eff,
+        child_allowance_eff=child_allowance_eff,
+        other_income=other_income,
         card_expense=card_expense,
         bank_expense=bank_expense,
         special_expense=special_expense,
         min_reserve=min_reserve,
-        investable_surplus=investable_surplus,
+        bank_investable_surplus=bank_investable_surplus,
     )
     st.plotly_chart(fig_wf, use_container_width=True)
 
@@ -352,12 +575,10 @@ def render_surplus_sim_page() -> None:
 
     s_col1, s_col2 = st.columns([1.2, 1.0])
     with s_col1:
-        default_buy = min(safe_buy_cap, 100_000) if safe_buy_cap > 0 else 0
         buy_amount = int(
             st.number_input(
                 "今回の買い増し予定額（円）",
                 min_value=0,
-                value=default_buy,
                 step=10_000,
                 key="sim_buy_amount",
             )
@@ -394,8 +615,11 @@ def render_surplus_sim_page() -> None:
     annual_net_div = annual_gross_div * tax_multiplier
     monthly_net_div = annual_net_div / 12.0
 
-    post_buy_balance = balance_after_outflow - buy_amount
-    post_buy_buffer_diff = post_buy_balance - min_reserve
+    # 配当再投資枠から優先充当し、超過分のみ銀行残高から拠出する
+    div_funded_buy = min(buy_amount, dividend_reinvest_budget)
+    bank_funded_buy = max(0, buy_amount - dividend_reinvest_budget)
+    post_buy_bank_balance = balance_after_outflow - bank_funded_buy
+    post_buy_buffer_diff = post_buy_bank_balance - min_reserve
 
     with s_col2:
         st.markdown("**買い増しシミュレーション結果**")
@@ -405,25 +629,24 @@ def render_surplus_sim_page() -> None:
 
         r3, r4 = st.columns(2)
         r3.metric(
-            "買い増し後の着地残高",
-            f"{post_buy_balance:,.0f} 円",
+            "買い増し後の銀行着地残高",
+            f"{post_buy_bank_balance:,.0f} 円",
             delta=f"最低維持ライン比 {post_buy_buffer_diff:+,.0f} 円",
             delta_color="normal" if post_buy_buffer_diff >= 0 else "inverse",
         )
         r4.metric(
-            "実効利回り（税引後）",
-            f"{expected_yield_pct * tax_multiplier:.2f} %",
+            "原資内訳（配当充当 / 銀行拠出）",
+            f"{div_funded_buy:,.0f} / {bank_funded_buy:,.0f} 円",
         )
 
-        if buy_amount > safe_buy_cap:
+        if buy_amount > total_buy_cap:
             st.error(
-                f"買い増し予定額（{buy_amount:,.0f} 円）が安全余力（{safe_buy_cap:,.0f} 円）を "
-                f"**{buy_amount - safe_buy_cap:,.0f} 円超過**しています。"
+                f"買い増し予定額（{buy_amount:,.0f} 円）が総買い増し可能額（{total_buy_cap:,.0f} 円）を "
+                f"**{buy_amount - total_buy_cap:,.0f} 円超過**しています。"
             )
         elif buy_amount > 0:
             st.success(
-                f"安全枠内です。買い増し後も最低維持残高に加えて "
-                f"**{post_buy_buffer_diff:,.0f} 円** の余裕が残ります。"
+                f"安全枠内です（配当充当 {div_funded_buy:,.0f} 円 ＋ 銀行拠出 {bank_funded_buy:,.0f} 円）。"
             )
 
         if is_nisa and buy_amount > nisa_remaining:
@@ -433,22 +656,34 @@ def render_surplus_sim_page() -> None:
             )
 
     # 買い増し額ごとのクイック比較テーブル
-    if safe_buy_cap > 0:
-        st.caption("参考：安全余力に対する配分パターン別シミュレーション")
-        ratios = [0.25, 0.50, 0.75, 1.00]
+    if total_buy_cap > 0:
+        st.caption("参考：総買い増し可能額に対する配分パターン別シミュレーション")
+        patterns: list[tuple[str, int]] = []
+        if dividend_reinvest_budget > 0:
+            patterns.append(("分配金再投資のみ", dividend_reinvest_budget))
+        for ratio in (0.50, 0.75, 1.00):
+            amt = int((total_buy_cap * ratio) // 10_000 * 10_000)
+            if amt > 0:
+                patterns.append((f"総可能額の {int(ratio * 100)}%", amt))
+
+        seen_amts: set[int] = set()
         rows = []
-        for ratio in ratios:
-            amt = int((safe_buy_cap * ratio) // 10_000 * 10_000)
-            if amt <= 0:
+        for label, amt in patterns:
+            if amt in seen_amts:
                 continue
+            seen_amts.add(amt)
+            div_part = min(amt, dividend_reinvest_budget)
+            bank_part = max(0, amt - dividend_reinvest_budget)
             net_yr = amt * (expected_yield_pct / 100.0) * tax_multiplier
             rows.append(
                 {
-                    "余力使用率": f"{int(ratio * 100)}%",
+                    "パターン": label,
                     "買い増し額(円)": amt,
+                    "配当充当(円)": div_part,
+                    "銀行拠出(円)": bank_part,
                     "年間配当増・税引後(円)": round(net_yr),
                     "月平均増・税引後(円)": round(net_yr / 12.0),
-                    "買い増し後着地残高(円)": balance_after_outflow - amt,
+                    "買い増し後銀行残高(円)": balance_after_outflow - bank_part,
                 }
             )
         if rows:
@@ -457,9 +692,11 @@ def render_surplus_sim_page() -> None:
                 comp_df.style.format(
                     {
                         "買い増し額(円)": "{:,.0f}",
+                        "配当充当(円)": "{:,.0f}",
+                        "銀行拠出(円)": "{:,.0f}",
                         "年間配当増・税引後(円)": "+{:,.0f}",
                         "月平均増・税引後(円)": "+{:,.0f}",
-                        "買い増し後着地残高(円)": "{:,.0f}",
+                        "買い増し後銀行残高(円)": "{:,.0f}",
                     }
                 ),
                 use_container_width=True,
