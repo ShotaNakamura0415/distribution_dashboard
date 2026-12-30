@@ -613,7 +613,7 @@ def render_dividends_nisa_page() -> None:
 
                 b_minus, b_val, b_plus = r_cols[7].columns([1, 1.2, 1])
                 b_minus.button(
-                    "－",
+                    "-",
                     key=f"sim_minus_{row_idx}_{code}_{acc}",
                     use_container_width=True,
                     disabled=add_qty <= 0,
@@ -625,7 +625,7 @@ def render_dividends_nisa_page() -> None:
                     unsafe_allow_html=True,
                 )
                 b_plus.button(
-                    "＋",
+                    "+",
                     key=f"sim_plus_{row_idx}_{code}_{acc}",
                     use_container_width=True,
                     on_click=_adjust_add_shares,
