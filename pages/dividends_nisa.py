@@ -22,6 +22,8 @@ COLOR_MAP = {
     "シミュレーション(追加)": "#FFA15A",
 }
 
+SIM_ACCOUNT_OPTIONS = ["保有通り", "NISA", "特定"]
+
 
 def _resolve_effective_ref_month(
     target_year: int,
@@ -79,13 +81,24 @@ def _zero_out_simulation_df(df: pd.DataFrame) -> pd.DataFrame:
     return reset_df
 
 
-def _bump_editor_version() -> None:
-    """data_editor の内部編集キャッシュを確実に破棄するためバージョンを進める。"""
-    current_version = int(st.session_state.get("holdings_editor_version", 0))
-    old_key = f"holdings_data_editor_{current_version}"
-    st.session_state.pop(old_key, None)
-    st.session_state.pop("holdings_data_editor", None)
-    st.session_state["holdings_editor_version"] = current_version + 1
+def _adjust_add_shares(row_idx: int, delta: float) -> None:
+    """指定行の追加株数を delta 分だけ増減する（下限 0）。"""
+    df = st.session_state.get("div_holdings_editor_current")
+    if df is None or row_idx not in df.index:
+        return
+    current = float(pd.to_numeric(df.at[row_idx, "追加株数"], errors="coerce") or 0.0)
+    df.at[row_idx, "追加株数"] = max(0.0, current + float(delta))
+    st.session_state["div_holdings_editor_current"] = df
+
+
+def _update_sim_account(row_idx: int, widget_key: str) -> None:
+    """指定行の試算口座区分をセレクトボックスの値で更新する。"""
+    df = st.session_state.get("div_holdings_editor_current")
+    if df is None or row_idx not in df.index:
+        return
+    selected = st.session_state.get(widget_key, "保有通り")
+    df.at[row_idx, "試算口座"] = str(selected)
+    st.session_state["div_holdings_editor_current"] = df
 
 
 def _clear_cached_csv_state() -> None:
@@ -107,7 +120,6 @@ def _clear_cached_csv_state() -> None:
         "dividend_forecast_summary",
     ):
         st.session_state.pop(k, None)
-    _bump_editor_version()
 
 
 def _publish_dividend_summary_to_state(
@@ -151,15 +163,12 @@ def _publish_dividend_summary_to_state(
 def render_dividends_nisa_page() -> None:
     st.title("📈 配当・NISA枠ビュー")
     st.caption(
-        "上段は現在の保有資産に基づく実績・予測、下段の編集テーブルで買い増しシミュレーションを重畳できます。"
+        "上段は現在の保有資産に基づく実績・予測、下段のボタン操作で買い増しシミュレーションを重畳できます。"
     )
 
     now = datetime.now()
     current_year = now.year
     current_month = now.month
-
-    if "holdings_editor_version" not in st.session_state:
-        st.session_state["holdings_editor_version"] = 0
 
     # ページ遷移で破棄されたウィジェットキーを、非ウィジェットの退避先から復元
     if "div_target_year" not in st.session_state:
@@ -291,7 +300,6 @@ def render_dividends_nisa_page() -> None:
         st.session_state["div_errors"] = fetch_errors + forecast_errors
         st.session_state["div_holdings_editor"] = holdings_df
         st.session_state["div_holdings_editor_current"] = holdings_df.copy()
-        _bump_editor_version()
         st.rerun()
 
     if "div_meta_by_code" not in st.session_state or "div_forecast_rows" not in st.session_state:
@@ -327,9 +335,13 @@ def render_dividends_nisa_page() -> None:
     if base_editor_df is None or len(base_editor_df) != len(df_p):
         base_editor_df = _build_editable_holdings_df(df_p, meta_by_code)
         st.session_state["div_holdings_editor"] = base_editor_df
+        st.session_state["div_holdings_editor_current"] = base_editor_df.copy()
 
     sim_state_key = "div_holdings_editor_current"
-    current_editor_df = st.session_state.get(sim_state_key, base_editor_df)
+    current_editor_df = st.session_state.get(sim_state_key)
+    if current_editor_df is None or len(current_editor_df) != len(df_p):
+        current_editor_df = base_editor_df.copy()
+        st.session_state[sim_state_key] = current_editor_df
 
     if apply_simulation:
         simulation_rows, est_sim_cost = build_simulation_rows_from_table(
@@ -466,62 +478,109 @@ def render_dividends_nisa_page() -> None:
             hide_index=True,
         )
 
-    # --- 4. 下部 買い増しシミュレーション（保有一覧テーブル編集） ---
+    # --- 4. 下部 買い増しシミュレーション（ボタン操作UI） ---
     st.divider()
-    with st.expander("🧮 買い増しシミュレーション（保有一覧テーブルを編集）", expanded=True):
-        col_btn1, col_btn2, _ = st.columns([1.6, 1.8, 3.6])
-        if col_btn1.button("追加株数をすべて0にリセット"):
-            reset_df = _zero_out_simulation_df(base_editor_df)
-            st.session_state["div_holdings_editor"] = reset_df
-            st.session_state[sim_state_key] = reset_df.copy()
-            _bump_editor_version()
-            st.rerun()
+    with st.expander("🧮 買い増しシミュレーション（ボタンで数量変更）", expanded=True):
+        ctrl1, ctrl2, ctrl3 = st.columns([1.8, 1.5, 1.5])
+        with ctrl1:
+            step_size = int(
+                st.radio(
+                    "1クリックの増減数（株・口）",
+                    options=[1, 10, 100],
+                    index=0,
+                    horizontal=True,
+                    key="div_sim_step_size",
+                )
+            )
+        with ctrl2:
+            only_added = st.checkbox(
+                "追加中のみ表示",
+                value=False,
+                key="div_sim_only_added",
+            )
+        with ctrl3:
+            if st.button("追加株数をすべて0にリセット", use_container_width=True):
+                reset_df = _zero_out_simulation_df(current_editor_df)
+                st.session_state["div_holdings_editor"] = reset_df.copy()
+                st.session_state[sim_state_key] = reset_df
+                st.rerun()
 
-        editor_key = f"holdings_data_editor_{st.session_state['holdings_editor_version']}"
-        edited_df = st.data_editor(
-            base_editor_df,
-            key=editor_key,
-            use_container_width=True,
-            hide_index=True,
-            disabled=[
-                "銘柄コード",
-                "銘柄名称",
-                "口座区分",
-                "保有株数",
-                "概算株価",
-                "年間配当/株",
-                "受取月",
-            ],
-            column_config={
-                "保有株数": st.column_config.NumberColumn(format="%.0f"),
-                "概算株価": st.column_config.NumberColumn(format="%.0f円"),
-                "年間配当/株": st.column_config.NumberColumn(format="%.1f円"),
-                "試算口座": st.column_config.SelectboxColumn(
-                    options=["保有通り", "NISA", "特定"],
-                    required=True,
-                ),
-                "追加株数": st.column_config.NumberColumn(
-                    min_value=0.0,
-                    max_value=100000.0,
-                    step=1.0,
-                    format="%.0f",
-                ),
-            },
-        )
-
-        st.session_state[sim_state_key] = edited_df.copy()
-        added_rows = edited_df[
-            pd.to_numeric(edited_df["追加株数"], errors="coerce").fillna(0) > 0
+        added_rows = current_editor_df[
+            pd.to_numeric(current_editor_df["追加株数"], errors="coerce").fillna(0) > 0
         ]
         if not added_rows.empty:
-            st.caption(
-                f"反映中の追加銘柄: {len(added_rows)}件 / "
-                f"合計追加株数: {pd.to_numeric(added_rows['追加株数'], errors='coerce').sum():,.0f}株 / "
-                f"概算投資額: {est_sim_cost:,.0f}円"
+            st.info(
+                f"反映中の追加銘柄: **{len(added_rows)}件** / "
+                f"合計追加株数: **{pd.to_numeric(added_rows['追加株数'], errors='coerce').sum():,.0f}株(口)** / "
+                f"概算投資額: **{est_sim_cost:,.0f}円**"
             )
-            if col_btn2.button("現在の編集内容をベース一覧に保存"):
-                saved_df = edited_df.copy()
-                st.session_state["div_holdings_editor"] = saved_df
-                st.session_state[sim_state_key] = saved_df.copy()
-                _bump_editor_version()
-                st.rerun()
+
+        display_df = added_rows if only_added else current_editor_df
+        if display_df.empty:
+            st.caption("追加中の銘柄はありません。各行の「+」ボタンで買い増し数量を増やせます。")
+        else:
+            # テーブルヘッダ
+            h_cols = st.columns([0.7, 2.0, 0.7, 0.8, 1.2, 1.0, 1.1, 1.6])
+            h_cols[0].markdown("**コード**")
+            h_cols[1].markdown("**銘柄名称**")
+            h_cols[2].markdown("**口座**")
+            h_cols[3].markdown("**保有**")
+            h_cols[4].markdown("**株価 / 年配当**")
+            h_cols[5].markdown("**受取月**")
+            h_cols[6].markdown("**試算口座**")
+            h_cols[7].markdown("**追加株数**")
+
+            for row_idx, row in display_df.iterrows():
+                code = str(row["銘柄コード"])
+                name = str(row["銘柄名称"])
+                acc = str(row["口座区分"])
+                held = float(row["保有株数"] or 0.0)
+                price = float(row["概算株価"] or 0.0)
+                div_rate = float(row["年間配当/株"] or 0.0)
+                pay_months_str = str(row["受取月"] or "-")
+                sim_acc = str(row.get("試算口座") or "保有通り")
+                add_qty = float(pd.to_numeric(row.get("追加株数", 0.0), errors="coerce") or 0.0)
+
+                r_cols = st.columns([0.7, 2.0, 0.7, 0.8, 1.2, 1.0, 1.1, 1.6])
+                r_cols[0].write(code)
+                r_cols[1].write(name)
+                r_cols[2].write(acc)
+                r_cols[3].write(f"{held:,.0f}")
+                r_cols[4].write(f"{price:,.0f}円 / {div_rate:,.0f}円")
+                r_cols[5].write(pay_months_str)
+
+                acc_key = f"sim_acc_{row_idx}_{code}_{acc}"
+                if acc_key not in st.session_state:
+                    st.session_state[acc_key] = (
+                        sim_acc if sim_acc in SIM_ACCOUNT_OPTIONS else "保有通り"
+                    )
+                r_cols[6].selectbox(
+                    "試算口座",
+                    options=SIM_ACCOUNT_OPTIONS,
+                    key=acc_key,
+                    label_visibility="collapsed",
+                    on_change=_update_sim_account,
+                    args=(row_idx, acc_key),
+                )
+
+                b_minus, b_val, b_plus = r_cols[7].columns([1, 1.2, 1])
+                b_minus.button(
+                    "－",
+                    key=f"sim_minus_{row_idx}_{code}_{acc}",
+                    use_container_width=True,
+                    disabled=add_qty <= 0,
+                    on_click=_adjust_add_shares,
+                    args=(row_idx, -step_size),
+                )
+                b_val.markdown(
+                    f"<div style='text-align:center; padding-top:6px; font-weight:bold;'>"
+                    f"{add_qty:,.0f}</div>",
+                    unsafe_allow_html=True,
+                )
+                b_plus.button(
+                    "＋",
+                    key=f"sim_plus_{row_idx}_{code}_{acc}",
+                    use_container_width=True,
+                    on_click=_adjust_add_shares,
+                    args=(row_idx, step_size),
+                )
