@@ -1,8 +1,8 @@
 distribution_dashboard/
 ├── main.py                      # アプリエントリポイント・マルチページナビゲーション
 ├── pages/                       # 画面（UI）層
-│   ├── surplus_sim.py           # 💰 余力＆買い増しシミュレータ
-│   ├── expenses.py              # 💳 支出・キャッシュアウト
+│   ├── surplus_sim.py           # 💰 投資余力シミュレーター
+│   ├── expenses.py              # 💳 支出モニタリング
 │   ├── dividends_nisa.py        # 📈 配当モニタリング（デフォルト表示）
 │   └── audit_triage.py          # 🕵️ 監査・トリアージ（任意読込）
 ├── services/                    # データアクセス・ビジネスロジック層
@@ -66,7 +66,7 @@ distribution_dashboard/
   │     └ 実績＋予測＋買い増し試算、年単位月平均、月別税引後配当をシミュレータへ連携
   ├── 💳 支出モニタリング (expenses.py)
   │     └ カード請求予定額・銀行固定支出・最新残高の可視化、カード予定額を連携
-  ├── 💰 投資余力シミュレーター (surplus_sim.py▶
+  ├── 💰 投資余力シミュレーター (surplus_sim.py)
   │     └ 銀行由来余力（残高＋給与・児童手当－支出－最低維持）＋ 前月分配金100%再投資枠
   └── 🕵️ 監査・トリアージ (audit_triage.py)
         └ 未分類明細・取込ログの確認　◀───────────────────▶    (Google Sheets: expenseBase)
