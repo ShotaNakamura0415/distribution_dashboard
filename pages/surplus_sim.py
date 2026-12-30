@@ -44,6 +44,18 @@ WIDGET_KEYS = (
 )
 
 
+def _prev_month(month: int) -> int:
+    """1〜12月の前月を返す（1月の前月は12月）。"""
+    return 12 if month == 1 else month - 1
+
+
+def _resolve_dividend_ref_month(target_month: int, dividend_timing: str) -> int:
+    """分配金の参照月（前月分 or 当月分）を返す。"""
+    if dividend_timing.startswith("前月分"):
+        return _prev_month(target_month)
+    return target_month
+
+
 def _extract_latest_salary(bank_df: pd.DataFrame) -> tuple[int, str]:
     """bank_tx_raw から直近の給与入金額と取引日を抽出する。"""
     if bank_df is None or bank_df.empty:
@@ -70,13 +82,20 @@ def _extract_latest_salary(bank_df: pd.DataFrame) -> tuple[int, str]:
 
 
 def _get_linked_dividend_for_month(
+    ref_month: int,
     target_month: int,
     dividend_mode: str,
+    dividend_timing: str,
 ) -> tuple[int, str]:
-    """dividends_nisa ページの集計結果から指定月の税引後分配金を取得する。"""
+    """dividends_nisa ページの集計結果から参照月の税引後分配金を取得する。"""
     summary = st.session_state.get("dividend_forecast_summary")
+    timing_tag = (
+        f"{ref_month}月着金→{target_month}月再投資"
+        if dividend_timing.startswith("前月分")
+        else f"{ref_month}月当月分"
+    )
     if not isinstance(summary, dict):
-        return 0, "配当・NISAページ未読込（手動入力可）"
+        return 0, f"配当・NISAページ未読込（{timing_tag}・手動入力可）"
 
     key = (
         "monthly_net_forecast"
@@ -84,10 +103,10 @@ def _get_linked_dividend_for_month(
         else "monthly_net_total"
     )
     monthly_map = summary.get(key, {})
-    amount = int(monthly_map.get(target_month, 0))
+    amount = int(monthly_map.get(ref_month, 0))
     year = summary.get("target_year", "")
     mode_label = "未入金予測" if dividend_mode == "未入金予測のみ" else "実績＋予測"
-    return amount, f"配当・NISAページ連携 ({year}年{target_month}月・{mode_label})"
+    return amount, f"配当・NISAページ連携 ({year}年・{timing_tag}・{mode_label})"
 
 
 def _compute_defaults(
@@ -163,10 +182,14 @@ def _compute_defaults(
 def _build_default_values(
     defaults: dict,
     target_month: int,
+    ref_month: int,
     dividend_mode: str,
+    dividend_timing: str,
 ) -> dict:
     """永続化・リセット用のデフォルト値辞書を組み立てる。"""
-    div_amount, _ = _get_linked_dividend_for_month(target_month, dividend_mode)
+    div_amount, _ = _get_linked_dividend_for_month(
+        ref_month, target_month, dividend_mode, dividend_timing
+    )
     return {
         "sim_bank_balance": defaults["bank_balance"],
         "sim_broker_cash": 0,
@@ -316,7 +339,7 @@ def render_surplus_sim_page() -> None:
     st.title("💰 余力＆買い増しシミュレータ")
     st.caption(
         "メインバンク残高・固定入金（給与・児童手当）・直近1回分の引き落とし見込から銀行由来の安全余力を算出し、"
-        "分配金100%再投資枠と合算して総買い増し可能額を試算します。"
+        "前月着金の分配金100%再投資枠と合算して総買い増し可能額を試算します。"
     )
 
     now = datetime.now()
@@ -324,8 +347,13 @@ def render_surplus_sim_page() -> None:
     saved_bank_cost_mode = str(
         st.session_state.get("sim_saved_bank_cost_mode", "直近月実績")
     )
+    saved_dividend_timing = str(
+        st.session_state.get(
+            "sim_saved_dividend_timing", "前月分（今月再投資・推奨）"
+        )
+    )
     saved_dividend_mode = str(
-        st.session_state.get("sim_saved_dividend_mode", "当月合計（実績＋予測）")
+        st.session_state.get("sim_saved_dividend_mode", "対象月合計（実績＋予測）")
     )
 
     with st.sidebar:
@@ -339,7 +367,7 @@ def render_surplus_sim_page() -> None:
 
         target_month = int(
             st.selectbox(
-                "判定対象月（児童手当・分配金連携）",
+                "判定対象月（児童手当・再投資実行月）",
                 options=list(range(1, 13)),
                 index=saved_target_month - 1,
                 format_func=lambda m: f"{m}月（{'偶数月・児童手当あり' if m % 2 == 0 else '奇数月'}）",
@@ -350,15 +378,23 @@ def render_surplus_sim_page() -> None:
             options=["直近月実績", "直近3か月平均"],
             index=0 if saved_bank_cost_mode == "直近月実績" else 1,
         )
+        dividend_timing = st.radio(
+            "分配金の参照月",
+            options=["前月分（今月再投資・推奨）", "当月分（参考）"],
+            index=0 if saved_dividend_timing.startswith("前月分") else 1,
+        )
         dividend_mode = st.radio(
             "配当・NISAページからの連携対象",
-            options=["当月合計（実績＋予測）", "未入金予測のみ"],
-            index=0 if saved_dividend_mode == "当月合計（実績＋予測）" else 1,
+            options=["対象月合計（実績＋予測）", "未入金予測のみ"],
+            index=0 if saved_dividend_mode != "未入金予測のみ" else 1,
         )
 
     st.session_state["sim_saved_target_month"] = target_month
     st.session_state["sim_saved_bank_cost_mode"] = bank_cost_mode
+    st.session_state["sim_saved_dividend_timing"] = dividend_timing
     st.session_state["sim_saved_dividend_mode"] = dividend_mode
+
+    ref_month = _resolve_dividend_ref_month(target_month, dividend_timing)
 
     with st.spinner("expenseBase から最新残高・支出データを読み込み中..."):
         bundle = load_expense_bundle()
@@ -371,9 +407,11 @@ def render_surplus_sim_page() -> None:
 
     defaults = _compute_defaults(bundle, bank_cost_mode=bank_cost_mode)
     linked_div_amount, linked_div_note = _get_linked_dividend_for_month(
-        target_month, dividend_mode
+        ref_month, target_month, dividend_mode, dividend_timing
     )
-    default_values = _build_default_values(defaults, target_month, dividend_mode)
+    default_values = _build_default_values(
+        defaults, target_month, ref_month, dividend_mode, dividend_timing
+    )
 
     # 1. ページ遷移で消えたウィジェットキーを永続辞書（または最新defaults）から必ず復元
     _restore_missing_widgets(default_values)
@@ -381,12 +419,15 @@ def render_surplus_sim_page() -> None:
     # 2. サイドバー設定の変更時は該当項目だけ最新値へ追従
     prev_mode = st.session_state.get("sim_prev_bank_cost_mode")
     prev_target_month = st.session_state.get("sim_prev_target_month")
+    prev_div_timing = st.session_state.get("sim_prev_dividend_timing")
     prev_div_mode = st.session_state.get("sim_prev_dividend_mode")
 
     if prev_mode is not None and prev_mode != bank_cost_mode:
         st.session_state["sim_bank_expense"] = defaults["bank_expense"]
     if prev_target_month is not None and prev_target_month != target_month:
         st.session_state["sim_include_child_allowance"] = target_month % 2 == 0
+        st.session_state["sim_dividend_reinvest"] = linked_div_amount
+    if prev_div_timing is not None and prev_div_timing != dividend_timing:
         st.session_state["sim_dividend_reinvest"] = linked_div_amount
     if prev_div_mode is not None and prev_div_mode != dividend_mode:
         st.session_state["sim_dividend_reinvest"] = linked_div_amount
@@ -397,6 +438,7 @@ def render_surplus_sim_page() -> None:
 
     st.session_state["sim_prev_bank_cost_mode"] = bank_cost_mode
     st.session_state["sim_prev_target_month"] = target_month
+    st.session_state["sim_prev_dividend_timing"] = dividend_timing
     st.session_state["sim_prev_dividend_mode"] = dividend_mode
 
     # 基準データの鮮度バナー
@@ -429,10 +471,11 @@ def render_surplus_sim_page() -> None:
         )
         broker_cash = int(
             st.number_input(
-                "証券口座の買付余力（円・任意）",
+                "証券口座の買付余力（円・分配金除く任意）",
                 min_value=0,
                 step=10_000,
                 key="sim_broker_cash",
+                help="前月着金の分配金は右側の『分配金100%再投資枠』で別枠計上するため、重複しないよう除いて入力してください。",
             )
         )
 
@@ -538,11 +581,16 @@ def render_surplus_sim_page() -> None:
         include_dividend_reinvest = st.checkbox(
             "分配金収入を100%再投資枠として加算",
             key="sim_include_dividend_reinvest",
-            help="生活費バッファとは切り離し、入ってきた分配金をそのまま買い増し原資に充てます。",
+            help="生活費バッファとは切り離し、前月着金した分配金をそのまま当月の買い増し原資に充てます。",
+        )
+        div_input_label = (
+            f"{ref_month}月着金の分配金・税引後（{target_month}月に再投資・円）"
+            if dividend_timing.startswith("前月分")
+            else f"{ref_month}月の分配金収入・税引後（円）"
         )
         dividend_reinvest_input = int(
             st.number_input(
-                f"{target_month}月の分配金収入・税引後（円）",
+                div_input_label,
                 min_value=0,
                 step=1_000,
                 key="sim_dividend_reinvest",
@@ -557,7 +605,7 @@ def render_surplus_sim_page() -> None:
                 st.rerun()
         else:
             st.caption(
-                "※ 「📈 配当・NISA枠」ページでCSV計算を実行すると、当月の税引後分配金が自動連携されます。"
+                "※ 「📈 配当・NISA枠」ページでCSV計算を実行すると、参照月の税引後分配金が自動連携されます。"
             )
 
     # --- 2. 余力計算（2階建てモデル） ---
@@ -574,7 +622,7 @@ def render_surplus_sim_page() -> None:
     bank_investable_surplus = balance_after_outflow - min_reserve
     bank_safe_buy_cap = max(0, bank_investable_surplus)
 
-    # 2階：分配金100%再投資枠
+    # 2階：分配金100%再投資枠（前月着金→当月再投資）
     dividend_reinvest_budget = dividend_reinvest_input if include_dividend_reinvest else 0
 
     # 総買い増し可能額
@@ -595,10 +643,15 @@ def render_surplus_sim_page() -> None:
         delta=f"最低維持ライン比 {bank_investable_surplus:+,.0f} 円",
         delta_color="normal" if bank_investable_surplus >= 0 else "inverse",
     )
+    div_delta_label = (
+        f"{ref_month}月着金 → {target_month}月再投資"
+        if dividend_timing.startswith("前月分")
+        else f"{ref_month}月 税引後分配金"
+    )
     k3.metric(
         "② 分配金 再投資枠（100%）",
         f"{dividend_reinvest_budget:,.0f} 円",
-        delta=f"{target_month}月 税引後分配金",
+        delta=div_delta_label,
         delta_color="off",
     )
     k4.metric(
@@ -613,7 +666,7 @@ def render_surplus_sim_page() -> None:
             st.warning(
                 f"銀行口座側は最低維持残高（{min_reserve:,.0f} 円）に対して "
                 f"**{abs(bank_investable_surplus):,.0f} 円不足**していますが、"
-                f"分配金再投資枠（**{dividend_reinvest_budget:,.0f} 円**）の範囲内であれば銀行残高を削らずに再投資できます。"
+                f"{ref_month}月着金の分配金再投資枠（**{dividend_reinvest_budget:,.0f} 円**）の範囲内であれば銀行残高を削らずに再投資できます。"
             )
         else:
             st.warning(
