@@ -351,7 +351,7 @@ def render_dividends_nisa_page() -> None:
     # 余力＆買い増しシミュレータ向けに月別税引後配当サマリーを共有
     _publish_dividend_summary_to_state(df_detail, target_year=target_year)
 
-    # --- 1. 上段 KPI（現状＋試算差分） ---
+    # --- 1. 上段 KPI（現状＋試算差分＋年単位の月平均） ---
     act_total = float(df_detail[df_detail["区分"] == "実績(確定)"]["入金額"].sum())
     pre_total = float(df_detail[df_detail["区分"] == "予測(未入金)"]["入金額"].sum())
     sim_total = float(
@@ -359,22 +359,47 @@ def render_dividends_nisa_page() -> None:
     )
     after_total = act_total + pre_total + sim_total
 
+    avg_act_month = act_total / 12.0
+    avg_pre_month = pre_total / 12.0
+    avg_sim_month = sim_total / 12.0
+    avg_after_month = after_total / 12.0
+
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric(f"{target_year}年の実績 (入金済み)", f"{act_total:,.0f} 円")
-    k2.metric("今後の予測 (手取り)", f"{pre_total:,.0f} 円")
+    k1.metric(
+        f"{target_year}年の実績 (入金済み)",
+        f"{act_total:,.0f} 円",
+        delta=f"年平均 {avg_act_month:,.0f} 円/月",
+        delta_color="off",
+    )
+    k2.metric(
+        "今後の予測 (手取り)",
+        f"{pre_total:,.0f} 円",
+        delta=f"年平均 {avg_pre_month:,.0f} 円/月",
+        delta_color="off",
+    )
     k3.metric(
         "追加シミュレーション",
         f"+{sim_total:,.0f} 円",
-        delta=f"概算投資 {est_sim_cost:,.0f} 円" if est_sim_cost > 0 else None,
+        delta=(
+            f"年平均 +{avg_sim_month:,.0f} 円/月 / 概算投資 {est_sim_cost:,.0f} 円"
+            if est_sim_cost > 0
+            else f"年平均 +{avg_sim_month:,.0f} 円/月"
+        ),
         delta_color="off",
     )
     k4.metric(
         "合計着地予想 (試算後)",
         f"{after_total:,.0f} 円",
-        delta=f"{sim_total:+,.0f} 円" if sim_total > 0 else None,
+        delta=f"年平均 {avg_after_month:,.0f} 円/月",
+        delta_color="normal" if sim_total > 0 else "off",
     )
 
-    # --- 2. 中段 積み上げ棒グラフ ---
+    st.caption(
+        f"📊 年単位の月平均（÷12）— 合計着地: **{avg_after_month:,.0f} 円/月** "
+        f"（実績 {avg_act_month:,.0f} / 予測 {avg_pre_month:,.0f} / 追加 {avg_sim_month:,.0f}）"
+    )
+
+    # --- 2. 中段 積み上げ棒グラフ（年単位の月平均水平線付き） ---
     fig = px.bar(
         df_sum,
         x="月表示",
@@ -385,6 +410,16 @@ def render_dividends_nisa_page() -> None:
         text_auto=".0f",
         barmode="stack",
     )
+    if after_total > 0:
+        fig.add_hline(
+            y=avg_after_month,
+            line_dash="dash",
+            line_width=2,
+            line_color="#D62728",
+            annotation_text=f"年平均: {avg_after_month:,.0f}円/月",
+            annotation_position="top right",
+            annotation_bgcolor="rgba(255,255,255,0.85)",
+        )
     st.plotly_chart(fig, use_container_width=True)
 
     # --- 3. 月別詳細テーブル（現状＋シミュレーション内訳） ---
