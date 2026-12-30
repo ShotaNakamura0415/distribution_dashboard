@@ -24,6 +24,19 @@ COLUMNS = [
     "口座",
 ]
 
+# 東証の4桁証券コード（従来4桁数字 + 2024年以降の英数字混在コード 例: 401A）
+TICKER_CODE_EXACT_RE = re.compile(r"^[0-9][0-9A-Z][0-9][0-9A-Z]$")
+TICKER_CODE_SEARCH_RE = re.compile(
+    r"(?<![0-9A-Z])([0-9][0-9A-Z][0-9][0-9A-Z])(?![0-9A-Z])"
+)
+
+# yfinance の配当履歴で一部月が欠損しやすい銘柄・新上場REIT・四半期配当銘柄の受取月オーバーライド
+PAY_MONTHS_OVERRIDE: dict[str, list[int]] = {
+    "3472": [2, 8],          # 日本ホテル＆レジデンシャル投資法人（5月・11月決算 -> 8月・2月支払）
+    "401A": [4, 10],         # 霞ヶ関ホテルリート投資法人（1月・7月決算 -> 4月・10月支払）
+    "7177": [3, 6, 9, 12],   # GMOフィナンシャルHD（四半期配当）
+}
+
 
 def load_dividend_history(
     file_content: bytes,
@@ -73,7 +86,8 @@ def load_dividend_history(
     paid_codes_this_month: set[str] = set()
 
     for _, r in df_target_year.iterrows():
-        code_match = re.search(r"(\d{4})", str(r.get("銘柄名", "")))
+        raw_name = str(r.get("銘柄名", ""))
+        code_match = TICKER_CODE_SEARCH_RE.search(raw_name.upper())
         code = code_match.group(1) if code_match else ""
 
         raw_acc = str(r.get("口座", ""))
@@ -87,7 +101,7 @@ def load_dividend_history(
             {
                 "月": int(r["受渡日"].month),
                 "コード": code,
-                "銘柄名": f"[{acc_label}] {r['銘柄名']}",
+                "銘柄名": f"[{acc_label}] {raw_name}",
                 "数量": qty,
                 "税引前金額": before_tax,
                 "入金額": after_tax,
@@ -118,8 +132,8 @@ def load_portfolio_csv(file_content: bytes) -> pd.DataFrame:
         if not parsed or not parsed[0]:
             continue
         row = parsed[0]
-        code = row[0].replace('"', "").strip()
-        if re.match(r"^\d{4}$", code) and len(row) >= 3:
+        code = row[0].replace('"', "").strip().upper()
+        if TICKER_CODE_EXACT_RE.match(code) and len(row) >= 3:
             qty = pd.to_numeric(str(row[2]).replace(",", "").strip(), errors="coerce")
             all_data.append(
                 {
@@ -139,22 +153,45 @@ def load_portfolio_csv(file_content: bytes) -> pd.DataFrame:
     ].sum()
 
 
+def _infer_pay_months_from_dividends(hist: pd.Series | None) -> list[int]:
+    """
+    yfinance の配当履歴から受取月（権利確定月+3か月）を推定する。
+    tail(2) だと同月重複や1回欠損で片方の月が落ちるため、直近2年分からユニーク抽出する。
+    """
+    if hist is None or hist.empty:
+        return [6, 12]
+
+    positive_hist = hist[hist > 0]
+    if positive_hist.empty:
+        return [6, 12]
+
+    latest_dt = positive_hist.index.max()
+    cutoff_dt = latest_dt - pd.Timedelta(days=730)
+    recent_hist = positive_hist[positive_hist.index >= cutoff_dt]
+    if recent_hist.empty:
+        recent_hist = positive_hist.tail(6)
+
+    recent_months = recent_hist.index.month
+    pay_months = sorted({((int(m) + 3 - 1) % 12) + 1 for m in recent_months})
+    return pay_months or [6, 12]
+
+
 @st.cache_data(ttl=60 * 60 * 12, show_spinner=False)
 def fetch_ticker_dividend_meta(code: str) -> dict[str, Any]:
     """yfinance から年間配当レートと推定受取月（権利確定月+3か月）をキャッシュ取得する。"""
-    ticker_sym = f"{code}.T"
+    clean_code = str(code).strip().upper()
+    ticker_sym = f"{clean_code}.T"
     try:
         tk = yf.Ticker(ticker_sym)
         info = tk.info or {}
         div_rate = float(
             info.get("trailingAnnualDividendRate") or info.get("dividendRate") or 0.0
         )
-        hist = tk.dividends
-        if hist is not None and not hist.empty:
-            recent_months = hist.tail(2).index.month
-            pay_months = sorted({((int(m) + 3 - 1) % 12) + 1 for m in recent_months})
+
+        if clean_code in PAY_MONTHS_OVERRIDE:
+            pay_months = list(PAY_MONTHS_OVERRIDE[clean_code])
         else:
-            pay_months = [6, 12]
+            pay_months = _infer_pay_months_from_dividends(tk.dividends)
 
         price = float(
             info.get("currentPrice")
@@ -163,7 +200,7 @@ def fetch_ticker_dividend_meta(code: str) -> dict[str, Any]:
             or 0.0
         )
         return {
-            "code": code,
+            "code": clean_code,
             "annual_dividend_per_share": max(div_rate, 0.0),
             "pay_months": pay_months,
             "price": max(price, 0.0),
@@ -171,14 +208,51 @@ def fetch_ticker_dividend_meta(code: str) -> dict[str, Any]:
             "error": "",
         }
     except Exception as exc:
+        fallback_months = list(PAY_MONTHS_OVERRIDE.get(clean_code, [6, 12]))
         return {
-            "code": code,
+            "code": clean_code,
             "annual_dividend_per_share": 0.0,
-            "pay_months": [6, 12],
+            "pay_months": fallback_months,
             "price": 0.0,
             "ok": False,
             "error": str(exc),
         }
+
+
+def find_dividend_meta_warnings(
+    df_portfolio: pd.DataFrame,
+    meta_by_code: dict[str, dict[str, Any]],
+) -> list[str]:
+    """受取月が1回以下、または年間配当単価が0円の保有銘柄を検出して警告メッセージ一覧を返す。"""
+    warnings: list[str] = []
+    if df_portfolio is None or df_portfolio.empty:
+        return warnings
+
+    seen: set[str] = set()
+    for _, row in df_portfolio.iterrows():
+        code = str(row["銘柄コード"]).strip().upper()
+        if code in seen:
+            continue
+        seen.add(code)
+        name = str(row["銘柄名称"]).strip()
+        meta = meta_by_code.get(code, {})
+        if not meta.get("ok"):
+            continue
+
+        pay_months = list(meta.get("pay_months") or [])
+        div_rate = float(meta.get("annual_dividend_per_share") or 0.0)
+
+        reasons: list[str] = []
+        if len(pay_months) <= 1:
+            months_str = ",".join(f"{m}月" for m in pay_months) if pay_months else "なし"
+            reasons.append(f"受取月が{len(pay_months)}回のみ（{months_str}）")
+        if div_rate <= 0.0:
+            reasons.append("年間配当/株が 0円")
+
+        if reasons:
+            warnings.append(f"{code} ({name}): " + " / ".join(reasons))
+
+    return warnings
 
 
 def build_forecast_rows(
@@ -192,7 +266,7 @@ def build_forecast_rows(
     errors: list[str] = []
 
     for _, row in df_portfolio.iterrows():
-        code = str(row["銘柄コード"])
+        code = str(row["銘柄コード"]).strip().upper()
         acc_type = str(row["口座区分"])
         qty = float(row["保有株数"] or 0.0)
         name = str(row["銘柄名称"])
@@ -295,7 +369,7 @@ def build_simulation_rows_from_table(
         if add_shares <= 0.0:
             continue
 
-        code = str(row["銘柄コード"]).strip()
+        code = str(row["銘柄コード"]).strip().upper()
         name = str(row["銘柄名称"]).strip()
         base_acc = str(row["口座区分"]).strip()
         override_acc = str(row.get("試算口座", "保有通り") or "保有通り").strip()
