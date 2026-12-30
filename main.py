@@ -4,6 +4,7 @@ import streamlit as st
 
 from pages.dividends_nisa import render_dividends_nisa_page
 from pages.expenses import render_expenses_page
+from pages.surplus_sim import render_surplus_sim_page
 
 st.set_page_config(
     page_title="家計・資産形成最適化ダッシュボード",
@@ -11,6 +12,11 @@ st.set_page_config(
 )
 
 pages = [
+    st.Page(
+        render_surplus_sim_page,
+        title="余力＆買い増しシミュレータ",
+        icon="💰",
+    ),
     st.Page(
         render_expenses_page,
         title="支出・キャッシュアウト",
