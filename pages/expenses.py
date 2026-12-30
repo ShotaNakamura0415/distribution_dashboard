@@ -6,9 +6,11 @@ import streamlit as st
 
 from services.expense_service import (
     clear_expense_cache,
+    get_latest_bank_balance,
     get_latest_sync_info,
     load_expense_bundle,
     normalize_statement_month,
+    summarize_bank_monthly,
     summarize_group_expenses,
     summarize_monthly_expenses,
 )
@@ -42,8 +44,8 @@ def _resolve_columns(ledger_df: pd.DataFrame) -> dict[str, str | None]:
 def render_expenses_page() -> None:
     st.title("💳 支出・キャッシュアウト")
     st.caption(
-        "expenseBase（Google Sheets）の ledger_view / sync_log を参照し、"
-        "月次支出の把握と余力シミュレータへの受け渡し額を算出します。"
+        "expenseBase（Google Sheets）の ledger_view / bank_tx_raw / sync_log を参照し、"
+        "カード支出・銀行実支出・メインバンク残高の把握と余力シミュレータへの受け渡し額を算出します。"
     )
 
     with st.sidebar:
@@ -63,7 +65,7 @@ def render_expenses_page() -> None:
             key="exp_include_unclassified",
         )
 
-    with st.spinner("expenseBase から支出データを読み込み中..."):
+    with st.spinner("expenseBase から支出・銀行データを読み込み中..."):
         bundle = load_expense_bundle()
 
     errors: list[str] = bundle.get("errors", [])
@@ -75,10 +77,11 @@ def render_expenses_page() -> None:
     ledger_df: pd.DataFrame = bundle.get("ledger_view", pd.DataFrame())
     triage_df: pd.DataFrame = bundle.get("triage_queue", pd.DataFrame())
     sync_log_df: pd.DataFrame = bundle.get("sync_log", pd.DataFrame())
+    bank_df: pd.DataFrame = bundle.get("bank_tx_raw", pd.DataFrame())
 
-    if ledger_df.empty:
+    if ledger_df.empty and bank_df.empty:
         st.info(
-            "ledger_view のデータが空か、取得できませんでした。"
+            "ledger_view / bank_tx_raw のデータが空か、取得できませんでした。"
             "Secrets の spreadsheet_id およびサービスアカウントの共有権限を確認してください。"
         )
         return
@@ -111,7 +114,8 @@ def render_expenses_page() -> None:
             for m in ledger_df["statement_month"].dropna().tolist()
             if normalize_statement_month(m)
         }
-    )
+    ) if not ledger_df.empty and "statement_month" in ledger_df.columns else []
+
     if not months:
         st.warning("有効な statement_month が見つかりません。")
         return
@@ -163,7 +167,27 @@ def render_expenses_page() -> None:
     )
     expected_expense = float(forecast_df["amount"].sum()) if not forecast_df.empty else 0.0
 
-    # 共有契約（ページ1：余力＆買い増しシミュレータ向け）
+    # --- 銀行データの集計 ---
+    bank_latest = get_latest_bank_balance(bank_df)
+    bank_monthly = summarize_bank_monthly(bank_df)
+
+    bank_target_month = "-"
+    bank_expense_month = 0.0
+    bank_income_month = 0.0
+    bank_card_settlement_month = 0.0
+    if not bank_monthly.empty:
+        matched_bank = bank_monthly[bank_monthly["tx_month"] == selected_month]
+        if not matched_bank.empty:
+            bank_row = matched_bank.iloc[-1]
+        else:
+            # カードが翌月速報(例:2027-01)のときは銀行側の最新月を参照
+            bank_row = bank_monthly.iloc[-1]
+        bank_target_month = str(bank_row["tx_month"])
+        bank_expense_month = float(bank_row["bank_expense"])
+        bank_income_month = float(bank_row["bank_income"])
+        bank_card_settlement_month = float(bank_row["card_settlement"])
+
+    # 共有契約（余力＆買い増しシミュレータ向け）
     st.session_state["expense_forecast_summary"] = {
         "statement_month": selected_month,
         "exclude_reimbursement": exclude_reimbursement,
@@ -173,19 +197,48 @@ def render_expenses_page() -> None:
         "reimbursement_amount": reimbursement_month,
         "unclassified_count": unclassified_count,
         "unclassified_amount": unclassified_amount,
+        "bank_latest_balance": bank_latest["balance"],
+        "bank_latest_tx_date": bank_latest["tx_date"],
+        "bank_target_month": bank_target_month,
+        "bank_expense_month": bank_expense_month,
     }
 
-    # --- 3. KPI 4枚 ---
+    # --- 3. KPI（上段：メインバンク / 下段：カード支出） ---
+    if not bank_df.empty:
+        st.subheader("🏦 メインバンク概況")
+        b1, b2, b3, b4 = st.columns(4)
+        b1.metric(
+            "メインバンク最新残高",
+            f"{bank_latest['balance']:,.0f} 円",
+            delta=f"最終取引日: {bank_latest['tx_date']}",
+            delta_color="off",
+        )
+        b2.metric(
+            f"{bank_target_month} 銀行実支出",
+            f"{bank_expense_month:,.0f} 円",
+            delta="ローン・iDeCo・ATM等（カード引落除外）",
+            delta_color="off",
+        )
+        b3.metric(
+            f"{bank_target_month} 銀行入金合計",
+            f"{bank_income_month:,.0f} 円",
+        )
+        b4.metric(
+            f"{bank_target_month} カード引落（除外済）",
+            f"{bank_card_settlement_month:,.0f} 円",
+        )
+
+    st.subheader(f"💳 カード支出概況（{selected_month}）")
     k1, k2, k3, k4 = st.columns(4)
     k1.metric(
-        f"{selected_month} 支出合計",
+        f"{selected_month} カード支出合計",
         f"{total_filtered_month:,.0f} 円",
         delta=f"立替除外 -{reimbursement_month:,.0f} 円"
         if exclude_reimbursement and reimbursement_month > 0
         else None,
         delta_color="off",
     )
-    k2.metric("余力計算への引渡額", f"{expected_expense:,.0f} 円")
+    k2.metric("余力計算への引渡額（カード）", f"{expected_expense:,.0f} 円")
     k3.metric(
         "未分類残件",
         f"{unclassified_count} 件",
@@ -194,7 +247,7 @@ def render_expenses_page() -> None:
     )
     k4.metric("立替・精算（参考）", f"{reimbursement_month:,.0f} 円")
 
-    # --- 4. グラフ（月次推移 ＆ カテゴリ別内訳） ---
+    # --- 4. グラフ（カード月次推移 ＆ カテゴリ別内訳） ---
     monthly_summary = summarize_monthly_expenses(
         ledger_df,
         exclude_reimbursement=exclude_reimbursement,
@@ -209,7 +262,7 @@ def render_expenses_page() -> None:
 
     g_col1, g_col2 = st.columns([1.3, 1.0])
     with g_col1:
-        st.subheader("📈 月次支出推移（昇順）")
+        st.subheader("📈 カード月次支出推移（昇順）")
         if monthly_summary.empty:
             st.info("月次集計データがありません。")
         else:
@@ -237,8 +290,73 @@ def render_expenses_page() -> None:
             )
             st.plotly_chart(fig_g, use_container_width=True)
 
-    # --- 5. 明細テーブル（検索・未分類フィルタ・高額順） ---
-    st.subheader(f"📋 明細一覧（{selected_month}）")
+    # --- 5. メインバンク月次推移・実支出明細 ---
+    if not bank_df.empty and not bank_monthly.empty:
+        st.divider()
+        st.subheader("🏦 メインバンク月次推移（実支出・月末残高）")
+        bg1, bg2 = st.columns(2)
+        with bg1:
+            fig_bank_exp = px.bar(
+                bank_monthly,
+                x="tx_month",
+                y="bank_expense",
+                text_auto=".0f",
+                labels={"tx_month": "取引月", "bank_expense": "銀行実支出(円)"},
+                title="月次銀行実支出（カード引落・証券振替除外）",
+            )
+            st.plotly_chart(fig_bank_exp, use_container_width=True)
+
+        with bg2:
+            fig_bank_bal = px.line(
+                bank_monthly,
+                x="tx_month",
+                y="month_end_balance",
+                markers=True,
+                labels={"tx_month": "取引月", "month_end_balance": "月末残高(円)"},
+                title="月末残高推移",
+            )
+            st.plotly_chart(fig_bank_bal, use_container_width=True)
+
+        with st.expander(f"🏦 銀行明細一覧（{bank_target_month}）", expanded=False):
+            only_bank_expense = st.checkbox(
+                "銀行実支出のみ表示（カード引落・入金・証券振替を除外）",
+                value=True,
+                key="exp_bank_only_expense",
+            )
+            bank_detail_df = bank_df[bank_df["tx_month"] == bank_target_month].copy()
+            if only_bank_expense:
+                bank_detail_df = bank_detail_df[
+                    (~bank_detail_df["exclude_from_expense"]) & (bank_detail_df["amount"] < 0)
+                ]
+            bank_detail_df = bank_detail_df.sort_values(
+                by=["tx_date", "_row_order"], ascending=[False, False]
+            )
+            if bank_detail_df.empty:
+                st.info("該当月の銀行明細はありません。")
+            else:
+                bank_show_cols = [
+                    c
+                    for c in [
+                        "tx_date",
+                        "description_norm",
+                        "amount",
+                        "balance_after",
+                        "flow_type",
+                        "exclude_from_expense",
+                    ]
+                    if c in bank_detail_df.columns
+                ]
+                st.dataframe(
+                    bank_detail_df[bank_show_cols].style.format(
+                        {"amount": "{:,.0f}", "balance_after": "{:,.0f}"}
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+    # --- 6. カード明細テーブル（検索・未分類フィルタ・高額順） ---
+    st.divider()
+    st.subheader(f"📋 カード明細一覧（{selected_month}）")
     f_col1, f_col2, f_col3 = st.columns([1.5, 1.2, 2.0])
     group_options = ["すべて"] + sorted(
         month_df["group_name"].dropna().astype(str).unique().tolist()

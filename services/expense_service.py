@@ -17,6 +17,7 @@ DEFAULT_SHEETS = {
     "ledger": "ledger_view",
     "triage": "triage_queue",
     "sync_log": "sync_log",
+    "bank_tx": "bank_tx_raw",
 }
 
 TIMESTAMP_COLS = (
@@ -62,6 +63,27 @@ def _clean_cell(row: pd.Series, candidates: tuple[str, ...], default: str = "-")
             if val and val.lower() not in {"nan", "none", "null", "-"}:
                 return val
     return default
+
+
+def _to_numeric_series(series: pd.Series) -> pd.Series:
+    cleaned = (
+        series.astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace("¥", "", regex=False)
+        .str.replace("￥", "", regex=False)
+        .str.replace("円", "", regex=False)
+        .str.strip()
+    )
+    return pd.to_numeric(cleaned, errors="coerce").fillna(0.0)
+
+
+def _to_bool_series(series: pd.Series) -> pd.Series:
+    return (
+        series.astype(str)
+        .str.strip()
+        .str.upper()
+        .isin(["TRUE", "1", "YES"])
+    )
 
 
 def _get_sheets_config() -> tuple[str, dict[str, Any], dict[str, str]]:
@@ -193,10 +215,7 @@ def load_ledger_view() -> pd.DataFrame:
         df["statement_month"] = ""
 
     if "amount" in df.columns:
-        df["amount"] = pd.to_numeric(
-            df["amount"].astype(str).str.replace(",", "", regex=False).str.strip(),
-            errors="coerce",
-        ).fillna(0.0)
+        df["amount"] = _to_numeric_series(df["amount"])
     else:
         df["amount"] = 0.0
 
@@ -249,10 +268,7 @@ def load_triage_queue() -> pd.DataFrame:
     if "statement_month" in df.columns:
         df["statement_month"] = df["statement_month"].map(normalize_statement_month)
     if "amount" in df.columns:
-        df["amount"] = pd.to_numeric(
-            df["amount"].astype(str).str.replace(",", "", regex=False).str.strip(),
-            errors="coerce",
-        ).fillna(0.0)
+        df["amount"] = _to_numeric_series(df["amount"])
     if "status" in df.columns:
         df["status"] = (
             df["status"].astype(str).str.strip().str.lower().replace({"": "pending"})
@@ -293,16 +309,74 @@ def load_sync_log() -> pd.DataFrame:
 
     for num_col in ("row_count", "total_amount"):
         if num_col in df.columns:
-            df[num_col] = pd.to_numeric(
-                df[num_col].astype(str).str.replace(",", "", regex=False).str.strip(),
-                errors="coerce",
-            ).fillna(0.0)
+            df[num_col] = _to_numeric_series(df[num_col])
 
     return df
 
 
+def load_bank_tx_raw() -> pd.DataFrame:
+    """bank_tx_raw を正規化して読み込む。"""
+    empty_cols = [
+        "bank_tx_key",
+        "tx_date",
+        "tx_month",
+        "amount",
+        "balance_after",
+        "description_raw",
+        "description_norm",
+        "flow_type",
+        "exclude_from_expense",
+        "source_file",
+        "imported_at",
+        "_row_order",
+    ]
+    df = _load_sheet_df("bank_tx")
+    if df.empty:
+        return pd.DataFrame(columns=empty_cols)
+
+    # シート上の並び順を保持（同日複数取引で末尾を最新と判定するため）
+    df["_row_order"] = range(len(df))
+
+    for num_col in ("amount", "balance_after"):
+        if num_col in df.columns:
+            df[num_col] = _to_numeric_series(df[num_col])
+        else:
+            df[num_col] = 0.0
+
+    if "exclude_from_expense" in df.columns:
+        df["exclude_from_expense"] = _to_bool_series(df["exclude_from_expense"])
+    else:
+        df["exclude_from_expense"] = False
+
+    for text_col in (
+        "bank_tx_key",
+        "tx_date",
+        "tx_month",
+        "description_raw",
+        "description_norm",
+        "flow_type",
+        "source_file",
+        "imported_at",
+    ):
+        if text_col in df.columns:
+            df[text_col] = df[text_col].astype(str).str.strip()
+        else:
+            df[text_col] = ""
+
+    if "tx_month" in df.columns:
+        df["tx_month"] = df["tx_month"].map(normalize_statement_month)
+        missing_month = df["tx_month"] == ""
+        if missing_month.any():
+            df.loc[missing_month, "tx_month"] = df.loc[
+                missing_month, "tx_date"
+            ].map(normalize_statement_month)
+
+    df = df[df["tx_date"] != ""].copy()
+    return df
+
+
 def load_expense_bundle() -> dict[str, Any]:
-    """3シートを一括取得し、正常系・部分エラーをまとめて返す。"""
+    """4シートを一括取得し、正常系・部分エラーをまとめて返す。"""
     errors: list[str] = []
 
     def _safe_load(loader, label: str) -> pd.DataFrame:
@@ -315,11 +389,13 @@ def load_expense_bundle() -> dict[str, Any]:
     ledger_df = _safe_load(load_ledger_view, "ledger_view")
     triage_df = _safe_load(load_triage_queue, "triage_queue")
     sync_log_df = _safe_load(load_sync_log, "sync_log")
+    bank_tx_df = _safe_load(load_bank_tx_raw, "bank_tx_raw")
 
     return {
         "ledger_view": ledger_df,
         "triage_queue": triage_df,
         "sync_log": sync_log_df,
+        "bank_tx_raw": bank_tx_df,
         "errors": errors,
     }
 
@@ -327,6 +403,85 @@ def load_expense_bundle() -> dict[str, Any]:
 def clear_expense_cache() -> None:
     """手動更新ボタン用に expenseBase のキャッシュを破棄する。"""
     _fetch_sheet_values_cached.clear()
+
+
+def get_latest_bank_balance(bank_df: pd.DataFrame) -> dict[str, Any]:
+    """
+    bank_tx_raw から最新残高情報を取得する。
+    tx_date が最新の行のうち、シート上で最も後ろにある行を最新取引とみなす。
+    """
+    if bank_df is None or bank_df.empty:
+        return {
+            "balance": 0.0,
+            "tx_date": "-",
+            "tx_month": "-",
+            "description": "-",
+            "amount": 0.0,
+            "row_count": 0,
+        }
+
+    df = bank_df.copy()
+    if "_row_order" not in df.columns:
+        df["_row_order"] = range(len(df))
+
+    ordered = df.sort_values(by=["tx_date", "_row_order"], ascending=[True, True])
+    latest = ordered.iloc[-1]
+
+    desc = str(latest.get("description_norm", "")).strip() or str(
+        latest.get("description_raw", "")
+    ).strip()
+
+    return {
+        "balance": float(latest.get("balance_after", 0.0)),
+        "tx_date": str(latest.get("tx_date", "-")) or "-",
+        "tx_month": str(latest.get("tx_month", "-")) or "-",
+        "description": desc or "-",
+        "amount": float(latest.get("amount", 0.0)),
+        "row_count": int(len(df)),
+    }
+
+
+def summarize_bank_monthly(bank_df: pd.DataFrame) -> pd.DataFrame:
+    """月次 (tx_month) ごとの銀行キャッシュフロー集計を返す。"""
+    cols = [
+        "tx_month",
+        "bank_expense",
+        "bank_income",
+        "card_settlement",
+        "transfer_out",
+        "month_end_balance",
+    ]
+    if bank_df is None or bank_df.empty or "tx_month" not in bank_df.columns:
+        return pd.DataFrame(columns=cols)
+
+    df = bank_df.copy()
+    if "_row_order" not in df.columns:
+        df["_row_order"] = range(len(df))
+
+    ordered = df.sort_values(by=["tx_date", "_row_order"], ascending=[True, True])
+
+    records: list[dict[str, Any]] = []
+    for month, grp in ordered.groupby("tx_month", sort=True):
+        if not month:
+            continue
+
+        expense_mask = (~grp["exclude_from_expense"]) & (grp["amount"] < 0)
+        income_mask = grp["amount"] > 0
+        card_mask = (grp["flow_type"] == "card_settlement") & (grp["amount"] < 0)
+        transfer_mask = (grp["flow_type"] == "transfer") & (grp["amount"] < 0)
+
+        records.append(
+            {
+                "tx_month": month,
+                "bank_expense": float(grp.loc[expense_mask, "amount"].abs().sum()),
+                "bank_income": float(grp.loc[income_mask, "amount"].sum()),
+                "card_settlement": float(grp.loc[card_mask, "amount"].abs().sum()),
+                "transfer_out": float(grp.loc[transfer_mask, "amount"].abs().sum()),
+                "month_end_balance": float(grp.iloc[-1]["balance_after"]),
+            }
+        )
+
+    return pd.DataFrame(records, columns=cols)
 
 
 def summarize_monthly_expenses(
