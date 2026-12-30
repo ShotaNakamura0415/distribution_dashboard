@@ -48,7 +48,7 @@ def _build_editable_holdings_df(
     """現在の保有一覧に、シミュレーション用の追加株数・試算口座列を付与する。"""
     records = []
     for _, row in df_portfolio.iterrows():
-        code = str(row["銘柄コード"])
+        code = str(row["銘柄コード"]).strip().upper()
         meta = meta_by_code.get(code, {})
         price = float(meta.get("price") or 0.0)
         div_rate = float(meta.get("annual_dividend_per_share") or 0.0)
@@ -161,9 +161,19 @@ def render_dividends_nisa_page() -> None:
     if "holdings_editor_version" not in st.session_state:
         st.session_state["holdings_editor_version"] = 0
 
-    saved_target_year = int(st.session_state.get("div_saved_target_year", current_year))
-    saved_apply_sim = bool(st.session_state.get("div_saved_apply_sim", True))
-    saved_include_past = bool(st.session_state.get("div_saved_include_past", False))
+    # ページ遷移で破棄されたウィジェットキーを、非ウィジェットの退避先から復元
+    if "div_target_year" not in st.session_state:
+        st.session_state["div_target_year"] = int(
+            st.session_state.get("div_saved_target_year", current_year)
+        )
+    if "div_apply_sim" not in st.session_state:
+        st.session_state["div_apply_sim"] = bool(
+            st.session_state.get("div_saved_apply_sim", True)
+        )
+    if "div_include_past" not in st.session_state:
+        st.session_state["div_include_past"] = bool(
+            st.session_state.get("div_saved_include_past", False)
+        )
 
     with st.sidebar:
         st.header("📁 SBI証券CSVアップロード")
@@ -203,19 +213,19 @@ def render_dividends_nisa_page() -> None:
                 "対象年",
                 min_value=2020,
                 max_value=2035,
-                value=saved_target_year,
                 step=1,
+                key="div_target_year",
             )
         )
         st.divider()
         st.header("🧪 シミュレーション設定")
         apply_simulation = st.toggle(
             "買い増しシミュレーションを反映",
-            value=saved_apply_sim,
+            key="div_apply_sim",
         )
         include_past_in_sim = st.checkbox(
             "シミュレーションに過去月も含める（年次試算用）",
-            value=saved_include_past,
+            key="div_include_past",
         )
 
     st.session_state["div_saved_target_year"] = target_year
