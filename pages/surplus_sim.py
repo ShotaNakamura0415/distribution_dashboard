@@ -20,6 +20,29 @@ TAX_RATE_TAXABLE = 0.20315
 DEFAULT_MIN_RESERVE = 300_000
 DEFAULT_NISA_REMAINING = 2_400_000
 
+PERSIST_KEY = "sim_persisted"
+WIDGET_KEYS = (
+    "sim_bank_balance",
+    "sim_broker_cash",
+    "sim_include_my_salary",
+    "sim_my_salary",
+    "sim_include_wife_salary",
+    "sim_wife_salary",
+    "sim_include_child_allowance",
+    "sim_child_allowance",
+    "sim_other_income",
+    "sim_card_expense",
+    "sim_bank_expense",
+    "sim_special_expense",
+    "sim_min_reserve",
+    "sim_include_dividend_reinvest",
+    "sim_dividend_reinvest",
+    "sim_buy_amount",
+    "sim_expected_yield",
+    "sim_account_type",
+    "sim_nisa_remaining",
+)
+
 
 def _extract_latest_salary(bank_df: pd.DataFrame) -> tuple[int, str]:
     """bank_tx_raw から直近の給与入金額と取引日を抽出する。"""
@@ -137,30 +160,67 @@ def _compute_defaults(
     }
 
 
-def _apply_defaults_to_state(
+def _build_default_values(
     defaults: dict,
     target_month: int,
     dividend_mode: str,
-) -> None:
-    """入力ウィジェット用の session_state を最新デフォルト値で上書きする。"""
+) -> dict:
+    """永続化・リセット用のデフォルト値辞書を組み立てる。"""
     div_amount, _ = _get_linked_dividend_for_month(target_month, dividend_mode)
+    return {
+        "sim_bank_balance": defaults["bank_balance"],
+        "sim_broker_cash": 0,
+        "sim_include_my_salary": False,
+        "sim_my_salary": defaults["latest_salary"],
+        "sim_include_wife_salary": False,
+        "sim_wife_salary": 0,
+        "sim_include_child_allowance": target_month % 2 == 0,
+        "sim_child_allowance": 0,
+        "sim_other_income": 0,
+        "sim_card_expense": defaults["card_expense"],
+        "sim_bank_expense": defaults["bank_expense"],
+        "sim_special_expense": 0,
+        "sim_min_reserve": DEFAULT_MIN_RESERVE,
+        "sim_include_dividend_reinvest": True,
+        "sim_dividend_reinvest": div_amount,
+        "sim_buy_amount": div_amount,
+        "sim_expected_yield": 4.0,
+        "sim_account_type": "NISA 成長投資枠（非課税）",
+        "sim_nisa_remaining": DEFAULT_NISA_REMAINING,
+    }
 
-    st.session_state["sim_bank_balance"] = defaults["bank_balance"]
-    st.session_state["sim_broker_cash"] = 0
-    st.session_state["sim_include_my_salary"] = False
-    st.session_state["sim_my_salary"] = defaults["latest_salary"]
-    st.session_state["sim_include_wife_salary"] = False
-    st.session_state["sim_wife_salary"] = 0
-    st.session_state["sim_include_child_allowance"] = target_month % 2 == 0
-    st.session_state["sim_child_allowance"] = 0
-    st.session_state["sim_other_income"] = 0
-    st.session_state["sim_card_expense"] = defaults["card_expense"]
-    st.session_state["sim_bank_expense"] = defaults["bank_expense"]
-    st.session_state["sim_special_expense"] = 0
-    st.session_state["sim_min_reserve"] = DEFAULT_MIN_RESERVE
-    st.session_state["sim_include_dividend_reinvest"] = True
-    st.session_state["sim_dividend_reinvest"] = div_amount
-    st.session_state["sim_buy_amount"] = div_amount
+
+def _apply_values_to_widgets(values: dict) -> None:
+    """永続辞書とウィジェットキーの両方へ値を反映する。"""
+    st.session_state[PERSIST_KEY] = dict(values)
+    for k, v in values.items():
+        st.session_state[k] = v
+
+
+def _restore_missing_widgets(default_values: dict) -> None:
+    """
+    ページ遷移で Streamlit に破棄されたウィジェットキーを、
+    永続辞書（sim_persisted）または最新デフォルト値から復元する。
+    """
+    persisted = st.session_state.get(PERSIST_KEY)
+    if not isinstance(persisted, dict):
+        persisted = dict(default_values)
+        st.session_state[PERSIST_KEY] = persisted
+
+    for k in WIDGET_KEYS:
+        if k not in st.session_state:
+            st.session_state[k] = persisted.get(k, default_values[k])
+
+
+def _save_widgets_to_persisted() -> None:
+    """現在のウィジェット値を非ウィジェットの永続辞書へ退避する。"""
+    persisted = st.session_state.get(PERSIST_KEY)
+    if not isinstance(persisted, dict):
+        persisted = {}
+    for k in WIDGET_KEYS:
+        if k in st.session_state:
+            persisted[k] = st.session_state[k]
+    st.session_state[PERSIST_KEY] = persisted
 
 
 def _build_waterfall_chart(
@@ -260,38 +320,45 @@ def render_surplus_sim_page() -> None:
     )
 
     now = datetime.now()
-    default_target_month = now.month
+    saved_target_month = int(st.session_state.get("sim_saved_target_month", now.month))
+    saved_bank_cost_mode = str(
+        st.session_state.get("sim_saved_bank_cost_mode", "直近月実績")
+    )
+    saved_dividend_mode = str(
+        st.session_state.get("sim_saved_dividend_mode", "当月合計（実績＋予測）")
+    )
 
     with st.sidebar:
         st.header("⚙️ シミュレータ設定")
         if st.button("expenseBase を再読込（キャッシュ破棄）", use_container_width=True):
             clear_expense_cache()
-            st.session_state.pop("sim_initialized", None)
+            st.session_state.pop(PERSIST_KEY, None)
+            for k in WIDGET_KEYS:
+                st.session_state.pop(k, None)
             st.rerun()
 
         target_month = int(
             st.selectbox(
                 "判定対象月（児童手当・分配金連携）",
                 options=list(range(1, 13)),
-                index=default_target_month - 1,
+                index=saved_target_month - 1,
                 format_func=lambda m: f"{m}月（{'偶数月・児童手当あり' if m % 2 == 0 else '奇数月'}）",
-                key="sim_target_month",
             )
         )
-
         bank_cost_mode = st.radio(
             "銀行固定支出の初期値ベース",
             options=["直近月実績", "直近3か月平均"],
-            index=0,
-            key="sim_bank_cost_mode",
+            index=0 if saved_bank_cost_mode == "直近月実績" else 1,
         )
-
         dividend_mode = st.radio(
             "配当・NISAページからの連携対象",
             options=["当月合計（実績＋予測）", "未入金予測のみ"],
-            index=0,
-            key="sim_dividend_mode",
+            index=0 if saved_dividend_mode == "当月合計（実績＋予測）" else 1,
         )
+
+    st.session_state["sim_saved_target_month"] = target_month
+    st.session_state["sim_saved_bank_cost_mode"] = bank_cost_mode
+    st.session_state["sim_saved_dividend_mode"] = dividend_mode
 
     with st.spinner("expenseBase から最新残高・支出データを読み込み中..."):
         bundle = load_expense_bundle()
@@ -306,29 +373,31 @@ def render_surplus_sim_page() -> None:
     linked_div_amount, linked_div_note = _get_linked_dividend_for_month(
         target_month, dividend_mode
     )
+    default_values = _build_default_values(defaults, target_month, dividend_mode)
 
-    # 初回初期化および対象月・モード変更時の自動追従
+    # 1. ページ遷移で消えたウィジェットキーを永続辞書（または最新defaults）から必ず復元
+    _restore_missing_widgets(default_values)
+
+    # 2. サイドバー設定の変更時は該当項目だけ最新値へ追従
     prev_mode = st.session_state.get("sim_prev_bank_cost_mode")
     prev_target_month = st.session_state.get("sim_prev_target_month")
     prev_div_mode = st.session_state.get("sim_prev_dividend_mode")
 
-    if not st.session_state.get("sim_initialized"):
-        _apply_defaults_to_state(defaults, target_month, dividend_mode)
-        st.session_state["sim_initialized"] = True
-        st.session_state["sim_prev_bank_cost_mode"] = bank_cost_mode
-        st.session_state["sim_prev_target_month"] = target_month
-        st.session_state["sim_prev_dividend_mode"] = dividend_mode
-    else:
-        if prev_mode != bank_cost_mode:
-            st.session_state["sim_bank_expense"] = defaults["bank_expense"]
-            st.session_state["sim_prev_bank_cost_mode"] = bank_cost_mode
-        if prev_target_month != target_month:
-            st.session_state["sim_include_child_allowance"] = target_month % 2 == 0
-            st.session_state["sim_dividend_reinvest"] = linked_div_amount
-            st.session_state["sim_prev_target_month"] = target_month
-        if prev_div_mode != dividend_mode:
-            st.session_state["sim_dividend_reinvest"] = linked_div_amount
-            st.session_state["sim_prev_dividend_mode"] = dividend_mode
+    if prev_mode is not None and prev_mode != bank_cost_mode:
+        st.session_state["sim_bank_expense"] = defaults["bank_expense"]
+    if prev_target_month is not None and prev_target_month != target_month:
+        st.session_state["sim_include_child_allowance"] = target_month % 2 == 0
+        st.session_state["sim_dividend_reinvest"] = linked_div_amount
+    if prev_div_mode is not None and prev_div_mode != dividend_mode:
+        st.session_state["sim_dividend_reinvest"] = linked_div_amount
+
+    # 配当ページを後から実行して戻ってきた場合、分配金が0のままなら自動反映
+    if linked_div_amount > 0 and st.session_state.get("sim_dividend_reinvest", 0) == 0:
+        st.session_state["sim_dividend_reinvest"] = linked_div_amount
+
+    st.session_state["sim_prev_bank_cost_mode"] = bank_cost_mode
+    st.session_state["sim_prev_target_month"] = target_month
+    st.session_state["sim_prev_dividend_mode"] = dividend_mode
 
     # 基準データの鮮度バナー
     st.info(
@@ -345,7 +414,7 @@ def render_surplus_sim_page() -> None:
         st.subheader(f"1️⃣ キャッシュフロー前提（{target_month}月・直近1回分の引き落としベース）")
     with btn_col:
         if st.button("最新データでリセット", use_container_width=True):
-            _apply_defaults_to_state(defaults, target_month, dividend_mode)
+            _apply_values_to_widgets(default_values)
             st.rerun()
 
     in_col1, in_col2, in_col3 = st.columns(3)
@@ -484,6 +553,7 @@ def render_surplus_sim_page() -> None:
             st.caption(f"連携元: {linked_div_note}（自動反映: {linked_div_amount:,.0f} 円）")
             if st.button("配当・NISAページの最新値で上書き", use_container_width=True):
                 st.session_state["sim_dividend_reinvest"] = linked_div_amount
+                _save_widgets_to_persisted()
                 st.rerun()
         else:
             st.caption(
@@ -588,7 +658,6 @@ def render_surplus_sim_page() -> None:
                 "想定配当・分配利回り（税引前・%）",
                 min_value=0.5,
                 max_value=8.0,
-                value=4.0,
                 step=0.1,
                 key="sim_expected_yield",
             )
@@ -603,11 +672,13 @@ def render_surplus_sim_page() -> None:
             st.number_input(
                 "NISA 成長投資枠の残り枠（円・参考）",
                 min_value=0,
-                value=DEFAULT_NISA_REMAINING,
                 step=100_000,
                 key="sim_nisa_remaining",
             )
         )
+
+    # ページ遷移に備えて現在の全ウィジェット値を永続辞書へ退避
+    _save_widgets_to_persisted()
 
     is_nisa = account_type.startswith("NISA")
     tax_multiplier = 1.0 if is_nisa else (1.0 - TAX_RATE_TAXABLE)
