@@ -70,6 +70,25 @@ def _bump_editor_version() -> None:
     st.session_state["holdings_editor_version"] = current_version + 1
 
 
+def _clear_cached_csv_state() -> None:
+    """保持中のCSVと計算結果をすべてクリアする。"""
+    for k in (
+        "div_portfolio_bytes",
+        "div_portfolio_name",
+        "div_history_bytes",
+        "div_history_name",
+        "div_meta_by_code",
+        "div_actual_rows",
+        "div_forecast_rows",
+        "div_errors",
+        "div_holdings_editor",
+        "div_holdings_editor_current",
+        "dividend_forecast_summary",
+    ):
+        st.session_state.pop(k, None)
+    _bump_editor_version()
+
+
 def _publish_dividend_summary_to_state(
     df_detail: pd.DataFrame,
     target_year: int,
@@ -121,6 +140,10 @@ def render_dividends_nisa_page() -> None:
     if "holdings_editor_version" not in st.session_state:
         st.session_state["holdings_editor_version"] = 0
 
+    saved_target_year = int(st.session_state.get("div_saved_target_year", current_year))
+    saved_apply_sim = bool(st.session_state.get("div_saved_apply_sim", True))
+    saved_include_past = bool(st.session_state.get("div_saved_include_past", False))
+
     with st.sidebar:
         st.header("📁 SBI証券CSVアップロード")
         portfolio_file = st.file_uploader(
@@ -133,29 +156,58 @@ def render_dividends_nisa_page() -> None:
             type="csv",
             key="div_history_csv",
         )
-        target_year = st.number_input(
-            "対象年",
-            min_value=2020,
-            max_value=2035,
-            value=current_year,
-            step=1,
+
+        # 新規アップロードがあれば非ウィジェット領域へ永続退避
+        if portfolio_file is not None:
+            st.session_state["div_portfolio_bytes"] = portfolio_file.getvalue()
+            st.session_state["div_portfolio_name"] = portfolio_file.name
+        if history_file is not None:
+            st.session_state["div_history_bytes"] = history_file.getvalue()
+            st.session_state["div_history_name"] = history_file.name
+
+        cached_portfolio_name = st.session_state.get("div_portfolio_name")
+        cached_history_name = st.session_state.get("div_history_name")
+        if cached_portfolio_name or cached_history_name:
+            st.caption(
+                f"保持中CSV:\n"
+                f"- 保有: {cached_portfolio_name or '未設定'}\n"
+                f"- 実績: {cached_history_name or '未設定'}"
+            )
+            if st.button("保持中のCSVをクリア", use_container_width=True):
+                _clear_cached_csv_state()
+                st.rerun()
+
+        target_year = int(
+            st.number_input(
+                "対象年",
+                min_value=2020,
+                max_value=2035,
+                value=saved_target_year,
+                step=1,
+            )
         )
         st.divider()
         st.header("🧪 シミュレーション設定")
         apply_simulation = st.toggle(
             "買い増しシミュレーションを反映",
-            value=True,
+            value=saved_apply_sim,
         )
         include_past_in_sim = st.checkbox(
             "シミュレーションに過去月も含める（年次試算用）",
-            value=False,
+            value=saved_include_past,
         )
 
-    if not portfolio_file:
+    st.session_state["div_saved_target_year"] = target_year
+    st.session_state["div_saved_apply_sim"] = apply_simulation
+    st.session_state["div_saved_include_past"] = include_past_in_sim
+
+    portfolio_bytes = st.session_state.get("div_portfolio_bytes")
+    history_bytes = st.session_state.get("div_history_bytes")
+
+    if not portfolio_bytes:
         st.info("サイドバーから保有証券一覧CSV（SaveFile.csv）をアップロードしてください。")
         return
 
-    portfolio_bytes = portfolio_file.getvalue()
     df_p = load_portfolio_csv(portfolio_bytes)
     if df_p.empty:
         st.warning("保有証券データを読み取れませんでした。CSVの形式を確認してください。")
@@ -163,10 +215,10 @@ def render_dividends_nisa_page() -> None:
 
     actual_rows: list[dict] = []
     paid_codes_now: set[str] = set()
-    if history_file:
+    if history_bytes:
         actual_rows, paid_codes_now = load_dividend_history(
-            history_file.getvalue(),
-            target_year=int(target_year),
+            history_bytes,
+            target_year=target_year,
             reference_month=current_month,
         )
 
@@ -240,7 +292,7 @@ def render_dividends_nisa_page() -> None:
     df_sum = summarize_by_month_and_category(df_detail)
 
     # 余力＆買い増しシミュレータ向けに月別税引後配当サマリーを共有
-    _publish_dividend_summary_to_state(df_detail, target_year=int(target_year))
+    _publish_dividend_summary_to_state(df_detail, target_year=target_year)
 
     # --- 1. 上段 KPI（現状＋試算差分） ---
     act_total = float(df_detail[df_detail["区分"] == "実績(確定)"]["入金額"].sum())
