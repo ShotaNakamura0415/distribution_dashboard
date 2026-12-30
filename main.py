@@ -14,17 +14,17 @@ st.set_page_config(
 pages = [
     st.Page(
         render_surplus_sim_page,
-        title="余力＆買い増しシミュレータ",
+        title="投資余力シミュレーター",
         icon="💰",
     ),
     st.Page(
         render_expenses_page,
-        title="支出・キャッシュアウト",
+        title="支出モニタリング",
         icon="💳",
     ),
     st.Page(
         render_dividends_nisa_page,
-        title="配当・NISA枠",
+        title="配当モニタリング",
         icon="📈",
         default=True,
     ),

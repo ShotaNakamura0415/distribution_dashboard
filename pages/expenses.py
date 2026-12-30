@@ -42,7 +42,7 @@ def _resolve_columns(ledger_df: pd.DataFrame) -> dict[str, str | None]:
 
 
 def render_expenses_page() -> None:
-    st.title("💳 支出・キャッシュアウト")
+    st.title("💳 支出モニタリング")
     st.caption(
         "expenseBase（Google Sheets）の ledger_view / bank_tx_raw / sync_log を参照し、"
         "カード支出・銀行実支出・メインバンク残高の把握と余力シミュレータへの受け渡し額を算出します。"

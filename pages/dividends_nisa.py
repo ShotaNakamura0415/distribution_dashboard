@@ -161,7 +161,7 @@ def _publish_dividend_summary_to_state(
 
 
 def render_dividends_nisa_page() -> None:
-    st.title("📈 配当・NISA枠ビュー")
+    st.title("📈 配当モニタリング")
     st.caption(
         "上段は現在の保有資産に基づく実績・予測、下段のボタン操作で買い増しシミュレーションを重畳できます。"
     )

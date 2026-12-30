@@ -17,7 +17,7 @@ from services.expense_service import (
 REIMBURSEMENT_GROUP = "立替・精算"
 UNCLASSIFIED_GROUP = "未分類"
 TAX_RATE_TAXABLE = 0.20315
-DEFAULT_MIN_RESERVE = 300_000
+DEFAULT_MIN_RESERVE = 50_000
 DEFAULT_NISA_REMAINING = 2_400_000
 
 PERSIST_KEY = "sim_persisted"
@@ -336,7 +336,7 @@ def _build_waterfall_chart(
 
 
 def render_surplus_sim_page() -> None:
-    st.title("💰 余力＆買い増しシミュレータ")
+    st.title("💰 投資余力シミュレータ")
     st.caption(
         "メインバンク残高・固定入金（給与・児童手当）・直近1回分の引き落とし見込から銀行由来の安全余力を算出し、"
         "前月着金の分配金100%再投資枠と合算して総買い増し可能額を試算します。"
@@ -605,7 +605,7 @@ def render_surplus_sim_page() -> None:
                 st.rerun()
         else:
             st.caption(
-                "※ 「📈 配当・NISA枠」ページでCSV計算を実行すると、参照月の税引後分配金が自動連携されます。"
+                "※ 「📈 配当モニタリング」ページでCSV計算を実行すると、参照月の税引後分配金が自動連携されます。"
             )
 
     # --- 2. 余力計算（2階建てモデル） ---
