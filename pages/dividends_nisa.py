@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 from datetime import datetime
 
 import pandas as pd
@@ -23,6 +24,29 @@ COLOR_MAP = {
 }
 
 SIM_ACCOUNT_OPTIONS = ["保有通り", "NISA", "特定"]
+
+SIM_TABLE_CSS = """
+<style>
+.sim-table-header {
+    font-size: 0.80rem;
+    font-weight: 700;
+    line-height: 1.3;
+    padding: 4px 0;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.35);
+}
+.sim-table-cell {
+    font-size: 0.82rem;
+    line-height: 1.35;
+    padding-top: 8px;
+}
+.sim-table-qty {
+    font-size: 0.85rem;
+    font-weight: 700;
+    text-align: center;
+    padding-top: 8px;
+}
+</style>
+"""
 
 
 def _resolve_effective_ref_month(
@@ -158,6 +182,22 @@ def _publish_dividend_summary_to_state(
         "annual_net_total": sum(monthly_total.values()),
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def _render_small_cell(col, text: str) -> None:
+    """買い増しシミュレーション表用の縮小テキストセルを描画する。"""
+    col.markdown(
+        f"<div class='sim-table-cell'>{html.escape(text)}</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_small_header(col, text: str) -> None:
+    """買い増しシミュレーション表用の縮小ヘッダを描画する。"""
+    col.markdown(
+        f"<div class='sim-table-header'>{html.escape(text)}</div>",
+        unsafe_allow_html=True,
+    )
 
 
 def render_dividends_nisa_page() -> None:
@@ -481,6 +521,8 @@ def render_dividends_nisa_page() -> None:
     # --- 4. 下部 買い増しシミュレーション（ボタン操作UI） ---
     st.divider()
     with st.expander("🧮 買い増しシミュレーション（ボタンで数量変更）", expanded=True):
+        st.markdown(SIM_TABLE_CSS, unsafe_allow_html=True)
+
         ctrl1, ctrl2, ctrl3 = st.columns([1.8, 1.5, 1.5])
         with ctrl1:
             step_size = int(
@@ -520,15 +562,21 @@ def render_dividends_nisa_page() -> None:
             st.caption("追加中の銘柄はありません。各行の「+」ボタンで買い増し数量を増やせます。")
         else:
             # テーブルヘッダ
-            h_cols = st.columns([0.7, 2.0, 0.7, 0.8, 1.2, 1.0, 1.1, 1.6])
-            h_cols[0].markdown("**コード**")
-            h_cols[1].markdown("**銘柄名称**")
-            h_cols[2].markdown("**口座**")
-            h_cols[3].markdown("**保有**")
-            h_cols[4].markdown("**株価 / 年配当**")
-            h_cols[5].markdown("**受取月**")
-            h_cols[6].markdown("**試算口座**")
-            h_cols[7].markdown("**追加株数**")
+            h_cols = st.columns([0.7, 2.0, 0.7, 0.8, 1.3, 1.0, 1.1, 1.6])
+            for col, label in zip(
+                h_cols,
+                [
+                    "コード",
+                    "銘柄名称",
+                    "口座",
+                    "保有",
+                    "株価 / 年配当",
+                    "受取月",
+                    "試算口座",
+                    "追加株数",
+                ],
+            ):
+                _render_small_header(col, label)
 
             for row_idx, row in display_df.iterrows():
                 code = str(row["銘柄コード"])
@@ -541,13 +589,13 @@ def render_dividends_nisa_page() -> None:
                 sim_acc = str(row.get("試算口座") or "保有通り")
                 add_qty = float(pd.to_numeric(row.get("追加株数", 0.0), errors="coerce") or 0.0)
 
-                r_cols = st.columns([0.7, 2.0, 0.7, 0.8, 1.2, 1.0, 1.1, 1.6])
-                r_cols[0].write(code)
-                r_cols[1].write(name)
-                r_cols[2].write(acc)
-                r_cols[3].write(f"{held:,.0f}")
-                r_cols[4].write(f"{price:,.0f}円 / {div_rate:,.0f}円")
-                r_cols[5].write(pay_months_str)
+                r_cols = st.columns([0.7, 2.0, 0.7, 0.8, 1.3, 1.0, 1.1, 1.6])
+                _render_small_cell(r_cols[0], code)
+                _render_small_cell(r_cols[1], name)
+                _render_small_cell(r_cols[2], acc)
+                _render_small_cell(r_cols[3], f"{held:,.0f}")
+                _render_small_cell(r_cols[4], f"{price:,.0f}円 / {div_rate:,.0f}円")
+                _render_small_cell(r_cols[5], pay_months_str)
 
                 acc_key = f"sim_acc_{row_idx}_{code}_{acc}"
                 if acc_key not in st.session_state:
@@ -573,8 +621,7 @@ def render_dividends_nisa_page() -> None:
                     args=(row_idx, -step_size),
                 )
                 b_val.markdown(
-                    f"<div style='text-align:center; padding-top:6px; font-weight:bold;'>"
-                    f"{add_qty:,.0f}</div>",
+                    f"<div class='sim-table-qty'>{add_qty:,.0f}</div>",
                     unsafe_allow_html=True,
                 )
                 b_plus.button(
