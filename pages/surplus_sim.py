@@ -95,7 +95,7 @@ def _get_linked_dividend_for_month(
         else f"{ref_month}月当月分"
     )
     if not isinstance(summary, dict):
-        return 0, f"配当・NISAページ未読込（{timing_tag}・手動入力可）"
+        return 0, f"配当モニタリングページ未読込（{timing_tag}・手動入力可）"
 
     key = (
         "monthly_net_forecast"
@@ -106,7 +106,7 @@ def _get_linked_dividend_for_month(
     amount = int(monthly_map.get(ref_month, 0))
     year = summary.get("target_year", "")
     mode_label = "未入金予測" if dividend_mode == "未入金予測のみ" else "実績＋予測"
-    return amount, f"配当・NISAページ連携 ({year}年・{timing_tag}・{mode_label})"
+    return amount, f"配当モニタリングページ連携 ({year}年・{timing_tag}・{mode_label})"
 
 
 def _compute_defaults(
@@ -145,7 +145,7 @@ def _compute_defaults(
     if isinstance(shared, dict) and shared.get("statement_month"):
         card_month = str(shared["statement_month"])
         card_expense_default = float(shared.get("expected_expense", 0.0))
-        card_source_note = f"支出ページ連携 ({card_month})"
+        card_source_note = f"支出モニタリングページ連携 ({card_month})"
     else:
         card_month = "-"
         card_expense_default = 0.0
@@ -336,7 +336,7 @@ def _build_waterfall_chart(
 
 
 def render_surplus_sim_page() -> None:
-    st.title("💰 投資余力シミュレータ")
+    st.title("💰 投資余力シミュレーター")
     st.caption(
         "メインバンク残高・固定入金（給与・児童手当）・直近1回分の引き落とし見込から銀行由来の安全余力を算出し、"
         "前月着金の分配金100%再投資枠と合算して総買い増し可能額を試算します。"
@@ -357,7 +357,7 @@ def render_surplus_sim_page() -> None:
     )
 
     with st.sidebar:
-        st.header("⚙️ シミュレータ設定")
+        st.header("⚙️ シミュレーター設定")
         if st.button("expenseBase を再読込（キャッシュ破棄）", use_container_width=True):
             clear_expense_cache()
             st.session_state.pop(PERSIST_KEY, None)
@@ -384,7 +384,7 @@ def render_surplus_sim_page() -> None:
             index=0 if saved_dividend_timing.startswith("前月分") else 1,
         )
         dividend_mode = st.radio(
-            "配当・NISAページからの連携対象",
+            "配当モニタリングページからの連携対象",
             options=["対象月合計（実績＋予測）", "未入金予測のみ"],
             index=0 if saved_dividend_mode != "未入金予測のみ" else 1,
         )

@@ -126,7 +126,7 @@ def _publish_dividend_summary_to_state(
     df_detail: pd.DataFrame,
     target_year: int,
 ) -> None:
-    """余力シミュレータ連携用に月別（1〜12月）の税引後配当サマリーを session_state へ保存する。"""
+    """投資余力シミュレーター連携用に月別（1〜12月）の税引後配当サマリーを session_state へ保存する。"""
     monthly_total: dict[int, int] = {}
     monthly_forecast: dict[int, int] = {}
     monthly_actual: dict[int, int] = {}
@@ -163,7 +163,7 @@ def _publish_dividend_summary_to_state(
 def render_dividends_nisa_page() -> None:
     st.title("📈 配当モニタリング")
     st.caption(
-        "上段は現在の保有資産に基づく実績・予測、下段のボタン操作で買い増しシミュレーションを重畳できます。"
+        "上段は現在の保有資産に基づく実績・予測、下段のボタン操作で買い増しシミュレーションを適用できます。"
     )
 
     now = datetime.now()
@@ -360,7 +360,7 @@ def render_dividends_nisa_page() -> None:
     )
     df_sum = summarize_by_month_and_category(df_detail)
 
-    # 余力＆買い増しシミュレータ向けに月別税引後配当サマリーを共有
+    # 投資余力シミュレーター向けに月別税引後配当サマリーを共有
     _publish_dividend_summary_to_state(df_detail, target_year=target_year)
 
     # --- 1. 上段 KPI（現状＋試算差分＋年単位の月平均） ---

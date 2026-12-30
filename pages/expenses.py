@@ -45,7 +45,7 @@ def render_expenses_page() -> None:
     st.title("💳 支出モニタリング")
     st.caption(
         "expenseBase（Google Sheets）の ledger_view / bank_tx_raw / sync_log を参照し、"
-        "カード支出・銀行実支出・メインバンク残高の把握と余力シミュレータへの受け渡し額を算出します。"
+        "カード支出・銀行実支出・メインバンク残高の把握と投資余力シミュレーターへの受け渡し額を算出します。"
     )
 
     with st.sidebar:
@@ -140,7 +140,7 @@ def render_expenses_page() -> None:
             month_filtered_df["group_name"] != REIMBURSEMENT_GROUP
         ]
 
-    # 余力シミュレータへ渡す支出見込の算出
+    # 投資余力シミュレーターへ渡す支出見込の算出
     forecast_df = month_filtered_df.copy()
     if not include_unclassified_in_forecast:
         forecast_df = forecast_df[forecast_df["group_name"] != UNCLASSIFIED_GROUP]
@@ -187,7 +187,7 @@ def render_expenses_page() -> None:
         bank_income_month = float(bank_row["bank_income"])
         bank_card_settlement_month = float(bank_row["card_settlement"])
 
-    # 共有契約（余力＆買い増しシミュレータ向け）
+    # 共有契約（投資余力シミュレーター向け）
     st.session_state["expense_forecast_summary"] = {
         "statement_month": selected_month,
         "exclude_reimbursement": exclude_reimbursement,
