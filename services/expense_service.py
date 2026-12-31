@@ -18,6 +18,7 @@ DEFAULT_SHEETS = {
     "triage": "triage_queue",
     "sync_log": "sync_log",
     "bank_tx": "bank_tx_raw",
+    "daily_brief": "daily_brief_log",
 }
 
 TIMESTAMP_COLS = (
@@ -375,8 +376,123 @@ def load_bank_tx_raw() -> pd.DataFrame:
     return df
 
 
+def load_daily_brief_log() -> pd.DataFrame:
+    """daily_brief_log を正規化して読み込む（シート未存在時は空DataFrameを返す）。"""
+    empty_cols = [
+        "run_at",
+        "brief_date",
+        "level",
+        "alert_reasons",
+        "defense_month",
+        "latest_bank_balance",
+        "expected_remaining_income",
+        "defense_card_projected",
+        "remaining_bank_fixed_outflow",
+        "min_reserve",
+        "current_bank_surplus",
+        "projected_bank_surplus",
+        "pace_statement_month",
+        "card_total",
+        "card_monthly_budget",
+        "projected_card_total",
+        "pace_diff_pct",
+        "daily_safe_spend",
+        "unclassified_count",
+        "ai_comment",
+    ]
+    try:
+        df = _load_sheet_df("daily_brief")
+    except gspread.exceptions.WorksheetNotFound:
+        return pd.DataFrame(columns=empty_cols)
+
+    if df.empty:
+        return pd.DataFrame(columns=empty_cols)
+
+    num_cols = (
+        "latest_bank_balance",
+        "expected_remaining_income",
+        "defense_card_projected",
+        "remaining_bank_fixed_outflow",
+        "min_reserve",
+        "current_bank_surplus",
+        "projected_bank_surplus",
+        "card_total",
+        "card_monthly_budget",
+        "projected_card_total",
+        "pace_diff_pct",
+        "daily_safe_spend",
+        "unclassified_count",
+    )
+    for col in num_cols:
+        if col in df.columns:
+            df[col] = _to_numeric_series(df[col])
+        else:
+            df[col] = 0.0
+
+    text_cols = (
+        "run_at",
+        "brief_date",
+        "level",
+        "alert_reasons",
+        "defense_month",
+        "pace_statement_month",
+        "ai_comment",
+    )
+    for col in text_cols:
+        if col in df.columns:
+            df[col] = df[col].astype(str).str.strip()
+        else:
+            df[col] = ""
+
+    df["defense_month"] = df["defense_month"].map(normalize_statement_month)
+    df["pace_statement_month"] = df["pace_statement_month"].map(
+        normalize_statement_month
+    )
+    df = df[df["brief_date"] != ""].copy()
+    if df.empty:
+        return pd.DataFrame(columns=empty_cols)
+
+    df = df.sort_values(by=["brief_date", "run_at"], ascending=[True, True]).reset_index(
+        drop=True
+    )
+    return df
+
+
+def get_latest_daily_brief(brief_df: pd.DataFrame) -> dict[str, Any] | None:
+    """daily_brief_log から最新1行を辞書形式で返す。"""
+    if brief_df is None or brief_df.empty:
+        return None
+
+    ordered = brief_df.sort_values(by=["brief_date", "run_at"], ascending=[True, True])
+    row = ordered.iloc[-1]
+    return {
+        "run_at": str(row.get("run_at", "")).strip() or "-",
+        "brief_date": str(row.get("brief_date", "")).strip() or "-",
+        "level": str(row.get("level", "")).strip() or "正常",
+        "alert_reasons": str(row.get("alert_reasons", "")).strip(),
+        "defense_month": str(row.get("defense_month", "")).strip() or "-",
+        "latest_bank_balance": float(row.get("latest_bank_balance", 0.0)),
+        "expected_remaining_income": float(row.get("expected_remaining_income", 0.0)),
+        "defense_card_projected": float(row.get("defense_card_projected", 0.0)),
+        "remaining_bank_fixed_outflow": float(
+            row.get("remaining_bank_fixed_outflow", 0.0)
+        ),
+        "min_reserve": float(row.get("min_reserve", 0.0)),
+        "current_bank_surplus": float(row.get("current_bank_surplus", 0.0)),
+        "projected_bank_surplus": float(row.get("projected_bank_surplus", 0.0)),
+        "pace_statement_month": str(row.get("pace_statement_month", "")).strip() or "-",
+        "card_total": float(row.get("card_total", 0.0)),
+        "card_monthly_budget": float(row.get("card_monthly_budget", 0.0)),
+        "projected_card_total": float(row.get("projected_card_total", 0.0)),
+        "pace_diff_pct": float(row.get("pace_diff_pct", 0.0)),
+        "daily_safe_spend": float(row.get("daily_safe_spend", 0.0)),
+        "unclassified_count": int(row.get("unclassified_count", 0)),
+        "ai_comment": str(row.get("ai_comment", "")).strip(),
+    }
+
+
 def load_expense_bundle() -> dict[str, Any]:
-    """4シートを一括取得し、正常系・部分エラーをまとめて返す。"""
+    """5シートを一括取得し、正常系・部分エラーをまとめて返す。"""
     errors: list[str] = []
 
     def _safe_load(loader, label: str) -> pd.DataFrame:
@@ -390,12 +506,14 @@ def load_expense_bundle() -> dict[str, Any]:
     triage_df = _safe_load(load_triage_queue, "triage_queue")
     sync_log_df = _safe_load(load_sync_log, "sync_log")
     bank_tx_df = _safe_load(load_bank_tx_raw, "bank_tx_raw")
+    daily_brief_df = _safe_load(load_daily_brief_log, "daily_brief_log")
 
     return {
         "ledger_view": ledger_df,
         "triage_queue": triage_df,
         "sync_log": sync_log_df,
         "bank_tx_raw": bank_tx_df,
+        "daily_brief_log": daily_brief_df,
         "errors": errors,
     }
 

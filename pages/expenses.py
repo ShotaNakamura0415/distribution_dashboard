@@ -7,6 +7,7 @@ import streamlit as st
 from services.expense_service import (
     clear_expense_cache,
     get_latest_bank_balance,
+    get_latest_daily_brief,
     get_latest_sync_info,
     load_expense_bundle,
     normalize_statement_month,
@@ -41,10 +42,104 @@ def _resolve_columns(ledger_df: pd.DataFrame) -> dict[str, str | None]:
     }
 
 
+def _render_daily_brief_section(brief_df: pd.DataFrame) -> None:
+    """daily_brief_log の最新ブリーフカードと日次推移グラフ（2日分以上）を描画する。"""
+    latest = get_latest_daily_brief(brief_df)
+    if latest is None:
+        return
+
+    st.subheader("🤖 日次AI余力防衛ブリーフ")
+
+    level = latest["level"]
+    header_line = (
+        f"**ステータス: {level}** ｜ 基準日: {latest['brief_date']} "
+        f"（更新: {latest['run_at']}）"
+    )
+    comment_body = latest["ai_comment"] or "AIコメントなし"
+    box_text = f"{header_line}\n\n{comment_body}"
+    if latest["alert_reasons"]:
+        box_text += f"\n\n検知理由: {latest['alert_reasons']}"
+
+    if level == "警戒":
+        st.error(box_text)
+    elif level == "注意":
+        st.warning(box_text)
+    elif level == "正常":
+        st.success(box_text)
+    else:
+        st.info(box_text)
+
+    pace_sign = "+" if latest["pace_diff_pct"] >= 0 else ""
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(
+        f"予測余力（{latest['defense_month']}防衛）",
+        f"{latest['projected_bank_surplus']:,.0f} 円",
+        delta=f"現時点: {latest['current_bank_surplus']:,.0f} 円",
+        delta_color="off",
+    )
+    m2.metric(
+        f"カード着地予測（{latest['pace_statement_month']}請求）",
+        f"{latest['projected_card_total']:,.0f} 円",
+        delta=f"予算比 {pace_sign}{latest['pace_diff_pct']:.0f}% / 予算 {latest['card_monthly_budget']:,.0f} 円",
+        delta_color="off",
+    )
+    m3.metric(
+        "1日あたり上限目安",
+        f"{latest['daily_safe_spend']:,.0f} 円/日",
+        delta=f"累計: {latest['card_total']:,.0f} 円",
+        delta_color="off",
+    )
+    m4.metric(
+        "未分類明細 (inbox)",
+        f"{latest['unclassified_count']} 件",
+        delta="mobile_inbox 残件",
+        delta_color="off",
+    )
+
+    # 2日分以上のログが蓄積されている場合のみ日次推移グラフを表示
+    if len(brief_df) >= 2:
+        t1, t2 = st.columns(2)
+        with t1:
+            fig_surplus = px.line(
+                brief_df,
+                x="brief_date",
+                y="projected_bank_surplus",
+                markers=True,
+                labels={
+                    "brief_date": "日付",
+                    "projected_bank_surplus": "着地ベース予測余力(円)",
+                },
+                title="着地ベース予測余力の日次推移",
+            )
+            fig_surplus.add_hline(y=0, line_dash="dash", line_color="red")
+            st.plotly_chart(fig_surplus, use_container_width=True)
+
+        with t2:
+            fig_card = px.line(
+                brief_df,
+                x="brief_date",
+                y="projected_card_total",
+                markers=True,
+                labels={
+                    "brief_date": "日付",
+                    "projected_card_total": "カード月末着地予測(円)",
+                },
+                title="カード月末着地予測の日次推移",
+            )
+            if latest["card_monthly_budget"] > 0:
+                fig_card.add_hline(
+                    y=latest["card_monthly_budget"],
+                    line_dash="dash",
+                    line_color="orange",
+                    annotation_text="月間予算",
+                )
+            st.plotly_chart(fig_card, use_container_width=True)
+
+
 def render_expenses_page() -> None:
     st.title("💳 支出モニタリング")
     st.caption(
-        "expenseBase（Google Sheets）の ledger_view / bank_tx_raw / sync_log を参照し、"
+        "expenseBase（Google Sheets）の ledger_view / bank_tx_raw / sync_log / daily_brief_log を参照し、"
         "カード支出・銀行実支出・メインバンク残高の把握と投資余力シミュレーターへの受け渡し額を算出します。"
     )
 
@@ -78,6 +173,7 @@ def render_expenses_page() -> None:
     triage_df: pd.DataFrame = bundle.get("triage_queue", pd.DataFrame())
     sync_log_df: pd.DataFrame = bundle.get("sync_log", pd.DataFrame())
     bank_df: pd.DataFrame = bundle.get("bank_tx_raw", pd.DataFrame())
+    brief_df: pd.DataFrame = bundle.get("daily_brief_log", pd.DataFrame())
 
     if ledger_df.empty and bank_df.empty:
         st.info(
@@ -106,6 +202,9 @@ def render_expenses_page() -> None:
         f"状態: **{sync_info['status'] or '-'}** | "
         f"triage残件: **pending {pending_count}件 / conflict {conflict_count}件**"
     )
+
+    # --- 1.5. 日次AI余力防衛ブリーフ（daily_brief_log） ---
+    _render_daily_brief_section(brief_df)
 
     # --- 2. 対象月の選択 ---
     months = sorted(
