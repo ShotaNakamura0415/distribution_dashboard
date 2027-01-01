@@ -111,6 +111,7 @@ def _render_daily_brief_section(brief_df: pd.DataFrame) -> None:
                 },
                 title="着地ベース予測余力の日次推移",
             )
+            fig_surplus.update_xaxes(type="category")
             fig_surplus.add_hline(y=0, line_dash="dash", line_color="red")
             st.plotly_chart(fig_surplus, use_container_width=True)
 
@@ -126,6 +127,7 @@ def _render_daily_brief_section(brief_df: pd.DataFrame) -> None:
                 },
                 title="カード月末着地予測の日次推移",
             )
+            fig_card.update_xaxes(type="category")
             if latest["card_monthly_budget"] > 0:
                 fig_card.add_hline(
                     y=latest["card_monthly_budget"],
