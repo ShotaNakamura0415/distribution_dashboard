@@ -94,15 +94,32 @@ def _get_linked_dividend_for_month(
     dividend_mode: str,
     dividend_timing: str,
 ) -> tuple[int, str]:
-    """dividends_nisa ページの集計結果から参照月の税引後分配金を取得する。"""
+    """dividends_nisa ページの集計結果から参照月の税引後分配金を取得する（1月前月分は前年12月実績を参照）。"""
     summary = st.session_state.get("dividend_forecast_summary")
+    is_prev_month_mode = dividend_timing.startswith("前月分")
     timing_tag = (
         f"{ref_month}月着金→{target_month}月再投資"
-        if dividend_timing.startswith("前月分")
+        if is_prev_month_mode
         else f"{ref_month}月当月分"
     )
     if not isinstance(summary, dict):
         return 0, f"配当モニタリングページ未読込（{timing_tag}・手動入力可）"
+
+    year = summary.get("target_year", "")
+
+    # 年またぎ（1月実行時の前月分）は今年12月の見込みではなく前年12月の実績を参照する
+    if is_prev_month_mode and target_month == 1:
+        prev_year = summary.get("prev_year", (int(year) - 1) if str(year).isdigit() else "前年")
+        if summary.get("has_history_csv"):
+            amount = int(summary.get("prev_year_dec_actual", 0))
+            return (
+                amount,
+                f"配当モニタリングページ連携 ({prev_year}年12月着金→{year}年1月再投資・前年実績)",
+            )
+        return (
+            0,
+            f"配当モニタリングページ連携 ({prev_year}年12月実績CSV未読込・手動入力可)",
+        )
 
     key = (
         "monthly_net_forecast"
@@ -111,7 +128,6 @@ def _get_linked_dividend_for_month(
     )
     monthly_map = summary.get(key, {})
     amount = int(monthly_map.get(ref_month, 0))
-    year = summary.get("target_year", "")
     mode_label = "未入金予測" if dividend_mode == "未入金予測のみ" else "実績＋予測"
     return amount, f"配当モニタリングページ連携 ({year}年・{timing_tag}・{mode_label})"
 

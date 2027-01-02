@@ -146,11 +146,40 @@ def _clear_cached_csv_state() -> None:
         st.session_state.pop(k, None)
 
 
+def _extract_prev_dec_actual(
+    history_bytes: bytes | None,
+    prev_year: int,
+) -> int:
+    """配当金実績CSVから前年12月の税引後入金額合計を抽出する。"""
+    if not history_bytes:
+        return 0
+    try:
+        prev_rows, _ = load_dividend_history(
+            history_bytes,
+            target_year=prev_year,
+            reference_month=12,
+        )
+    except Exception:
+        return 0
+
+    total = 0.0
+    for r in prev_rows:
+        try:
+            m = int(r.get("月", 0))
+            amt = float(r.get("入金額", 0.0) or 0.0)
+            if m == 12:
+                total += amt
+        except (TypeError, ValueError):
+            continue
+    return int(round(total))
+
+
 def _publish_dividend_summary_to_state(
     df_detail: pd.DataFrame,
     target_year: int,
+    history_bytes: bytes | None = None,
 ) -> None:
-    """投資余力シミュレーター連携用に月別（1〜12月）の税引後配当サマリーを session_state へ保存する。"""
+    """投資余力シミュレーター連携用に月別（1〜12月）および前年12月実績の税引後配当サマリーを session_state へ保存する。"""
     monthly_total: dict[int, int] = {}
     monthly_forecast: dict[int, int] = {}
     monthly_actual: dict[int, int] = {}
@@ -174,8 +203,14 @@ def _publish_dividend_summary_to_state(
             monthly_forecast[m] = 0
             monthly_actual[m] = 0
 
+    prev_year = int(target_year) - 1
+    prev_year_dec_actual = _extract_prev_dec_actual(history_bytes, prev_year=prev_year)
+
     st.session_state["dividend_forecast_summary"] = {
         "target_year": int(target_year),
+        "prev_year": prev_year,
+        "prev_year_dec_actual": prev_year_dec_actual,
+        "has_history_csv": bool(history_bytes),
         "monthly_net_total": monthly_total,
         "monthly_net_forecast": monthly_forecast,
         "monthly_net_actual": monthly_actual,
@@ -400,8 +435,12 @@ def render_dividends_nisa_page() -> None:
     )
     df_sum = summarize_by_month_and_category(df_detail)
 
-    # 投資余力シミュレーター向けに月別税引後配当サマリーを共有
-    _publish_dividend_summary_to_state(df_detail, target_year=target_year)
+    # 投資余力シミュレーター向けに月別税引後配当サマリー（前年12月実績含む）を共有
+    _publish_dividend_summary_to_state(
+        df_detail,
+        target_year=target_year,
+        history_bytes=history_bytes,
+    )
 
     # --- 1. 上段 KPI（現状＋試算差分＋年単位の月平均） ---
     act_total = float(df_detail[df_detail["区分"] == "実績(確定)"]["入金額"].sum())
