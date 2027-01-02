@@ -316,6 +316,7 @@ def render_expenses_page() -> None:
     # --- 銀行データの集計 ---
     bank_latest = get_latest_bank_balance(bank_df)
     bank_monthly = summarize_bank_monthly(bank_df)
+    latest_brief = get_latest_daily_brief(brief_df)
 
     bank_target_month = "-"
     bank_expense_month = 0.0
@@ -346,6 +347,12 @@ def render_expenses_page() -> None:
         "bank_latest_tx_date": bank_latest["tx_date"],
         "bank_target_month": bank_target_month,
         "bank_expense_month": bank_expense_month,
+        "defense_month": latest_brief["defense_month"] if latest_brief else "-",
+        "remaining_bank_fixed_outflow": (
+            latest_brief["remaining_bank_fixed_outflow"]
+            if latest_brief
+            else bank_expense_month
+        ),
     }
 
     # --- 3. KPI（上段：メインバンク / 下段：カード支出） ---

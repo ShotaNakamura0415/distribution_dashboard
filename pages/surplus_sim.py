@@ -9,6 +9,7 @@ import streamlit as st
 from services.expense_service import (
     clear_expense_cache,
     get_latest_bank_balance,
+    get_latest_daily_brief,
     load_expense_bundle,
     normalize_statement_month,
     summarize_bank_monthly,
@@ -19,6 +20,12 @@ UNCLASSIFIED_GROUP = "未分類"
 TAX_RATE_TAXABLE = 0.20315
 DEFAULT_MIN_RESERVE = 50_000
 DEFAULT_NISA_REMAINING = 2_400_000
+
+BANK_COST_MODE_OPTIONS = (
+    "固定費マスタ残（推奨）",
+    "直近月実績",
+    "直近3か月平均",
+)
 
 PERSIST_KEY = "sim_persisted"
 WIDGET_KEYS = (
@@ -116,10 +123,12 @@ def _compute_defaults(
     """expenseBase のデータと session_state からシミュレータ初期値を算出する。"""
     ledger_df: pd.DataFrame = bundle.get("ledger_view", pd.DataFrame())
     bank_df: pd.DataFrame = bundle.get("bank_tx_raw", pd.DataFrame())
+    brief_df: pd.DataFrame = bundle.get("daily_brief_log", pd.DataFrame())
 
-    # 1. メインバンク最新残高・直近給与・銀行実支出
+    # 1. メインバンク最新残高・直近給与・銀行固定支出見込
     bank_latest = get_latest_bank_balance(bank_df)
     bank_monthly = summarize_bank_monthly(bank_df)
+    latest_brief = get_latest_daily_brief(brief_df)
     latest_salary, latest_salary_date = _extract_latest_salary(bank_df)
 
     bank_balance = float(bank_latest.get("balance", 0.0))
@@ -127,7 +136,22 @@ def _compute_defaults(
 
     bank_expense_default = 0.0
     bank_expense_label = "データなし"
-    if not bank_monthly.empty:
+    if bank_cost_mode == "固定費マスタ残（推奨）":
+        if latest_brief is not None:
+            bank_expense_default = float(
+                latest_brief.get("remaining_bank_fixed_outflow", 0.0)
+            )
+            bank_expense_label = (
+                f"固定費マスタ残 ({latest_brief['defense_month']}防衛 / "
+                f"{latest_brief['brief_date']}時点)"
+            )
+        elif not bank_monthly.empty:
+            latest_row = bank_monthly.iloc[-1]
+            bank_expense_default = float(latest_row["bank_expense"])
+            bank_expense_label = (
+                f"直近月実績フォールバック ({latest_row['tx_month']})"
+            )
+    elif not bank_monthly.empty:
         if bank_cost_mode == "直近3か月平均":
             recent = bank_monthly.tail(3)
             bank_expense_default = float(recent["bank_expense"].mean())
@@ -345,8 +369,11 @@ def render_surplus_sim_page() -> None:
     now = datetime.now()
     saved_target_month = int(st.session_state.get("sim_saved_target_month", now.month))
     saved_bank_cost_mode = str(
-        st.session_state.get("sim_saved_bank_cost_mode", "直近月実績")
+        st.session_state.get("sim_saved_bank_cost_mode", BANK_COST_MODE_OPTIONS[0])
     )
+    if saved_bank_cost_mode not in BANK_COST_MODE_OPTIONS:
+        saved_bank_cost_mode = BANK_COST_MODE_OPTIONS[0]
+
     saved_dividend_timing = str(
         st.session_state.get(
             "sim_saved_dividend_timing", "前月分（今月再投資・推奨）"
@@ -375,8 +402,8 @@ def render_surplus_sim_page() -> None:
         )
         bank_cost_mode = st.radio(
             "銀行固定支出の初期値ベース",
-            options=["直近月実績", "直近3か月平均"],
-            index=0 if saved_bank_cost_mode == "直近月実績" else 1,
+            options=list(BANK_COST_MODE_OPTIONS),
+            index=BANK_COST_MODE_OPTIONS.index(saved_bank_cost_mode),
         )
         dividend_timing = st.radio(
             "分配金の参照月",
@@ -552,7 +579,7 @@ def render_surplus_sim_page() -> None:
                 min_value=0,
                 step=10_000,
                 key="sim_bank_expense",
-                help="住宅ローン・iDeCo・保険・ATM引出など（カード引落除外済）",
+                help="デフォルトは fixed_expenses の未出現分（daily_brief 連携・消込済を除外）。ATM引出等を見込む場合はここで加算または特別支出枠に入力してください。",
             )
         )
         special_expense = int(
@@ -561,7 +588,7 @@ def render_surplus_sim_page() -> None:
                 min_value=0,
                 step=10_000,
                 key="sim_special_expense",
-                help="旅行・車検・税金・大型購入など直近で控える単発支出",
+                help="旅行・車検・税金・大型購入・ATM引出予定など直近で控える単発支出",
             )
         )
 
