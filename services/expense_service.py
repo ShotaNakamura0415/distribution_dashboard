@@ -5,6 +5,7 @@ from typing import Any
 
 import gspread
 import pandas as pd
+import requests
 import streamlit as st
 from google.oauth2.service_account import Credentials
 
@@ -120,6 +121,53 @@ def _get_sheets_config() -> tuple[str, dict[str, Any], dict[str, str]]:
                 sheet_names[key] = str(val).strip()
 
     return spreadsheet_id, service_account_info, sheet_names
+
+
+def _get_gas_webhook_config() -> tuple[str, str]:
+    """Streamlit Secrets から GAS Webhook の URL と認証トークンを取得する。"""
+    secrets = st.secrets
+    url = ""
+    token = ""
+
+    if "expense_base" in secrets:
+        eb = secrets["expense_base"]
+        if "gas_webhook_url" in eb:
+            url = str(eb["gas_webhook_url"]).strip()
+        if "gas_webhook_token" in eb:
+            token = str(eb["gas_webhook_token"]).strip()
+
+    if not url and "GAS_WEBHOOK_URL" in secrets:
+        url = str(secrets["GAS_WEBHOOK_URL"]).strip()
+    if not token and "GAS_WEBHOOK_TOKEN" in secrets:
+        token = str(secrets["GAS_WEBHOOK_TOKEN"]).strip()
+
+    if not url or not token:
+        raise ValueError(
+            "Streamlit Secrets の [expense_base] に gas_webhook_url / gas_webhook_token が設定されていません。"
+        )
+
+    return url, token
+
+
+def trigger_gas_pipeline(send_email: bool = False) -> dict[str, Any]:
+    """GAS Webアプリ(webhook.gs)へPOSTし、CSV取込＋ブリーフ再計算を手動実行する。"""
+    url, token = _get_gas_webhook_config()
+    resp = requests.post(
+        url,
+        json={"token": token, "send_email": bool(send_email)},
+        timeout=120,
+    )
+    resp.raise_for_status()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"GASからの応答がJSONではありません（HTTP {resp.status_code}）。デプロイ権限を確認してください。"
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise RuntimeError("GASからの応答形式が不正です。")
+    return data
 
 
 @st.cache_resource(show_spinner=False)
@@ -335,7 +383,6 @@ def load_bank_tx_raw() -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame(columns=empty_cols)
 
-    # シート上の並び順を保持（同日複数取引で末尾を最新と判定するため）
     df["_row_order"] = range(len(df))
 
     for num_col in ("amount", "balance_after"):
@@ -699,7 +746,6 @@ def get_latest_sync_info(sync_log_df: pd.DataFrame) -> dict[str, Any]:
                 _clean_cell(ok_row, MONTH_COLS, default="")
             )
 
-    # 過去行を遡って空欄でない statement_month も控えておく
     fallback_month = last_success_month
     if not fallback_month:
         for idx in range(len(sync_log_df) - 1, -1, -1):

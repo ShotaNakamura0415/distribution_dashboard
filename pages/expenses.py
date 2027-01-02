@@ -14,6 +14,7 @@ from services.expense_service import (
     summarize_bank_monthly,
     summarize_group_expenses,
     summarize_monthly_expenses,
+    trigger_gas_pipeline,
 )
 
 REIMBURSEMENT_GROUP = "立替・精算"
@@ -96,7 +97,6 @@ def _render_daily_brief_section(brief_df: pd.DataFrame) -> None:
         delta_color="off",
     )
 
-    # 2日分以上のログが蓄積されている場合のみ日次推移グラフを表示
     if len(brief_df) >= 2:
         t1, t2 = st.columns(2)
         with t1:
@@ -151,6 +151,27 @@ def render_expenses_page() -> None:
             clear_expense_cache()
             st.rerun()
 
+        st.divider()
+        st.subheader("⚡ GAS 手動実行")
+        send_brief_email = st.checkbox(
+            "実行時にGmail通知も送る",
+            value=False,
+            key="exp_gas_send_email",
+        )
+        if st.button("🔄 CSV取込＋ブリーフ再実行", use_container_width=True, type="primary"):
+            with st.spinner("GASでCSV取込とブリーフ再計算を実行中..."):
+                try:
+                    res = trigger_gas_pipeline(send_email=send_brief_email)
+                    st.session_state["gas_pipeline_result"] = res
+                    clear_expense_cache()
+                    st.rerun()
+                except Exception as exc:
+                    st.session_state["gas_pipeline_result"] = {
+                        "ok": False,
+                        "error": str(exc),
+                    }
+
+        st.divider()
         exclude_reimbursement = st.toggle(
             f"「{REIMBURSEMENT_GROUP}」を除外",
             value=True,
@@ -161,6 +182,30 @@ def render_expenses_page() -> None:
             value=True,
             key="exp_include_unclassified",
         )
+
+    # 手動実行結果のフィードバック表示（1回のみ表示して消去）
+    pipeline_res = st.session_state.pop("gas_pipeline_result", None)
+    if pipeline_res:
+        if pipeline_res.get("ok"):
+            steps = pipeline_res.get("steps", {})
+            detail_parts = [
+                f"カードCSV: {steps.get('card_csv', {}).get('message', '-')}",
+                f"銀行CSV: {steps.get('bank_csv', {}).get('message', '-')}",
+                f"ブリーフ: {steps.get('daily_brief', {}).get('message', '-')}",
+            ]
+            st.success(
+                f"GAS手動実行が完了しました（{pipeline_res.get('executed_at', '')}）｜ "
+                + " / ".join(detail_parts)
+            )
+            step_errors = [
+                f"{k}: {v.get('message')}"
+                for k, v in steps.items()
+                if isinstance(v, dict) and v.get("status") == "error"
+            ]
+            if step_errors:
+                st.warning("一部ステップでエラーが発生しました: " + " | ".join(step_errors))
+        else:
+            st.error(f"GAS手動実行に失敗しました: {pipeline_res.get('error', '不明なエラー')}")
 
     with st.spinner("expenseBase から支出・銀行データを読み込み中..."):
         bundle = load_expense_bundle()
@@ -281,7 +326,6 @@ def render_expenses_page() -> None:
         if not matched_bank.empty:
             bank_row = matched_bank.iloc[-1]
         else:
-            # カードが翌月速報(例:2027-01)のときは銀行側の最新月を参照
             bank_row = bank_monthly.iloc[-1]
         bank_target_month = str(bank_row["tx_month"])
         bank_expense_month = float(bank_row["bank_expense"])

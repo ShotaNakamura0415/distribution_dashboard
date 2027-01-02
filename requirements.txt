@@ -4,3 +4,4 @@ plotly
 yfinance
 gspread
 google-auth
+requests
